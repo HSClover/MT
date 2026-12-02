@@ -7,3 +7,5 @@ __pycache__/
 *.py[cod]
 .venv/
 .gradle/
+/models/eval_report.txt
+/models/*.before_cache.json
