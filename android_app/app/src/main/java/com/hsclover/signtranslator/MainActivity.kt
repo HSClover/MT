@@ -2,6 +2,7 @@ package com.hsclover.signtranslator
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -14,9 +15,11 @@ import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -51,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var previewView: PreviewView
     private lateinit var overlayView: KeypointOverlay
     private lateinit var serverInput: EditText
+    private lateinit var portInput: EditText
     private lateinit var connectButton: Button
     private lateinit var statusView: TextView
     private lateinit var wordsView: TextView
@@ -67,14 +71,6 @@ class MainActivity : AppCompatActivity() {
         window.statusBarColor = Color.rgb(15, 23, 42)
         window.navigationBarColor = Color.rgb(15, 23, 42)
         createLayout()
-
-        serverInput.setText(
-            getSharedPreferences(PREFERENCES, MODE_PRIVATE)
-                .getString(SERVER_IP_KEY, DEFAULT_SERVER_IP)
-        )
-        connectButton.setOnClickListener {
-            if (webSocket == null) connectToServer() else disconnectFromServer()
-        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
@@ -93,34 +89,32 @@ class MainActivity : AppCompatActivity() {
         }
         setContentView(root)
 
-        val connectionRow = LinearLayout(this).apply {
+        val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        serverInput = EditText(this).apply {
-            hint = "PC 서버 IP"
-            setSingleLine(true)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.LTGRAY)
-            setPadding(dp(10), 0, dp(10), 0)
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                android.text.InputType.TYPE_TEXT_VARIATION_URI
-        }
-        connectionRow.addView(
-            serverInput,
-            LinearLayout.LayoutParams(0, dp(48), 1f)
-        )
-        connectButton = Button(this).apply { text = "서버 연결" }
-        connectionRow.addView(connectButton)
-        root.addView(connectionRow)
-
         statusView = TextView(this).apply {
             text = "연결 대기 중"
             setTextColor(Color.WHITE)
             textSize = 14f
-            setPadding(0, dp(4), 0, dp(8))
+            setPadding(0, dp(4), dp(8), dp(8))
         }
-        root.addView(statusView)
+        headerRow.addView(
+            statusView,
+            LinearLayout.LayoutParams(0, dp(48), 1f)
+        )
+        val settingsButton = ImageButton(this).apply {
+            setImageResource(android.R.drawable.ic_menu_preferences)
+            imageTintList = ColorStateList.valueOf(Color.WHITE)
+            contentDescription = "설정"
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnClickListener { showSettingsDialog() }
+        }
+        headerRow.addView(
+            settingsButton,
+            LinearLayout.LayoutParams(dp(48), dp(48))
+        )
+        root.addView(headerRow)
 
         val cameraContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -180,6 +174,51 @@ class MainActivity : AppCompatActivity() {
         root.addView(results, resultsParams)
     }
 
+    private fun showSettingsDialog() {
+        val preferences = getSharedPreferences(PREFERENCES, MODE_PRIVATE)
+        serverInput = EditText(this).apply {
+            hint = "PC 서버 IP 또는 호스트명"
+            setSingleLine(true)
+            isEnabled = webSocket == null
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_URI
+            setText(preferences.getString(SERVER_IP_KEY, DEFAULT_SERVER_IP))
+        }
+        portInput = EditText(this).apply {
+            hint = "포트"
+            setSingleLine(true)
+            isEnabled = webSocket == null
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(preferences.getString(SERVER_PORT_KEY, DEFAULT_SERVER_PORT))
+        }
+        connectButton = Button(this).apply {
+            text = if (webSocket == null) "서버 연결" else "연결 해제"
+        }
+
+        val dialogContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), dp(8))
+            addView(label("서버 IP"))
+            addView(serverInput)
+            addView(label("포트"))
+            addView(portInput)
+            addView(connectButton)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("서버 설정")
+            .setView(dialogContent)
+            .setNegativeButton("닫기", null)
+            .create()
+        dialog.setOnShowListener {
+            connectButton.setOnClickListener {
+                if (webSocket == null) connectToServer() else disconnectFromServer()
+                connectButton.text =
+                    if (webSocket == null) "서버 연결" else "연결 해제"
+            }
+        }
+        dialog.show()
+    }
+
     private fun label(text: String) = TextView(this).apply {
         this.text = text
         textSize = 12f
@@ -219,21 +258,28 @@ class MainActivity : AppCompatActivity() {
 
     private fun connectToServer() {
         val host = serverInput.text.toString().trim()
+        val port = portInput.text.toString().trim().toIntOrNull()
         if (host.isBlank() || host.contains("/") || host.contains(":")) {
             setStatus("서버 IP 또는 호스트명을 확인하세요")
             return
         }
+        if (port == null || port !in 1..65535) {
+            setStatus("포트는 1~65535 사이의 숫자를 입력하세요")
+            return
+        }
         val request = try {
-            Request.Builder().url("ws://$host:8000/ws").build()
+            Request.Builder().url("ws://$host:$port/ws").build()
         } catch (error: IllegalArgumentException) {
             setStatus("서버 주소를 확인하세요: ${error.localizedMessage}")
             return
         }
         serverInput.isEnabled = false
+        portInput.isEnabled = false
         getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
             .putString(SERVER_IP_KEY, host)
+            .putString(SERVER_PORT_KEY, port.toString())
             .apply()
-        setStatus("연결 시도 중 ($host)...")
+        setStatus("연결 시도 중 ($host:$port)...")
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(socket: WebSocket, response: Response) {
                 runOnUiThread {
@@ -273,6 +319,7 @@ class MainActivity : AppCompatActivity() {
                 webSocket = null
                 runOnUiThread {
                     serverInput.isEnabled = true
+                    portInput.isEnabled = true
                     connectButton.text = "서버 연결"
                     setStatus("연결 실패: ${error.localizedMessage ?: "서버 오류"}")
                 }
@@ -283,6 +330,7 @@ class MainActivity : AppCompatActivity() {
                 webSocket = null
                 runOnUiThread {
                     serverInput.isEnabled = true
+                    portInput.isEnabled = true
                     connectButton.text = "서버 연결"
                     setStatus("서버 연결 닫힘")
                 }
@@ -294,8 +342,9 @@ class MainActivity : AppCompatActivity() {
         webSocket?.close(1000, "User disconnected")
         webSocket = null
         waitingForResponse.set(false)
-        serverInput.isEnabled = true
-        connectButton.text = "서버 연결"
+        if (::serverInput.isInitialized) serverInput.isEnabled = true
+        if (::portInput.isInitialized) portInput.isEnabled = true
+        if (::connectButton.isInitialized) connectButton.text = "서버 연결"
         overlayView.setKeypoints(emptyList())
         setStatus("연결 끊김")
     }
@@ -444,6 +493,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val PREFERENCES = "sign_translator"
         private const val SERVER_IP_KEY = "server_ip"
+        private const val SERVER_PORT_KEY = "server_port"
         private const val DEFAULT_SERVER_IP = "192.168.0.10"
+        private const val DEFAULT_SERVER_PORT = "8000"
     }
 }

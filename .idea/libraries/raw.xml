@@ -1,0 +1,12 @@
+<component name="libraryTable">
+  <library name="raw">
+    <CLASSES>
+      <root url="jar://$PROJECT_DIR$/data/raw/NIKL_Sign_Language_Parallel_Corpus_2025_v1.0_da8.zip!/" />
+      <root url="jar://$PROJECT_DIR$/data/raw/NIKL_Sign_Language_Parallel_Corpus_2025_v1.0_me2.zip!/" />
+      <root url="jar://$PROJECT_DIR$/data/raw/NIKL_Korean_Sign_Language-Korean_Parallel_Corpus_2024_v1.1.zip!/" />
+      <root url="jar://$PROJECT_DIR$/data/raw/NIKL_Sign_Language_Parallel_Corpus_2025_v1.0_me1.zip!/" />
+    </CLASSES>
+    <JAVADOC />
+    <SOURCES />
+  </library>
+</component>
