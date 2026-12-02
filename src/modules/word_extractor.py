@@ -1,8 +1,10 @@
 import sys
 import json
+import os
+import time
 from pathlib import Path
 from collections import Counter
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -31,51 +33,10 @@ from src.config import (
 MERGED_JSON_PATH = PROCESSED_DATA_DIR / "merged_nikl_data.json"
 HIDDEN_DIM = 128
 
-
-class TemporalAttention(nn.Module):
-    def __init__(self, hidden_dim: int):
-        super().__init__()
-        self.attn = nn.Sequential(
-            nn.Linear(hidden_dim, 64),
-            nn.Tanh(),
-            nn.Linear(64, 1),
-        )
-
-    def forward(self, lstm_output: torch.Tensor) -> torch.Tensor:
-        attn_weights = torch.softmax(self.attn(lstm_output), dim=1)
-        return torch.sum(attn_weights * lstm_output, dim=1)
-
-
-class SignLanguageClassifier(nn.Module):
-    def __init__(self, input_dim: int = INPUT_DIM, num_classes: int = 100, hidden_dim: int = HIDDEN_DIM):
-        super().__init__()
-        self.conv1 = nn.Conv1d(in_channels=input_dim, out_channels=64, kernel_size=3, padding=1)
-        self.bn1 = nn.BatchNorm1d(64)
-        self.relu = nn.ReLU()
-
-        self.lstm = nn.LSTM(
-            input_size=64,
-            hidden_size=hidden_dim,
-            num_layers=2,
-            batch_first=True,
-            bidirectional=True,
-        )
-        self.attention = TemporalAttention(hidden_dim * 2)
-        self.fc = nn.Sequential(
-            nn.Linear(hidden_dim * 2, 128),
-            nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(128, num_classes),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x.permute(0, 2, 1)
-        x = self.relu(self.bn1(self.conv1(x)))
-        x = x.permute(0, 2, 1)
-
-        lstm_out, _ = self.lstm(x)
-        context = self.attention(lstm_out)
-        return self.fc(context)
+# 특징 전처리와 모델은 features.py / model.py 단일 구현체를 사용한다.
+# 추론(main, app)이 임포트하는 구현과 학습 구현이 갈라지는 것을 막기 위한 목적이다.
+from src.modules.features import normalize_keypoints, extract_features_with_velocity
+from src.modules.model import SignLanguageClassifier
 
 
 class SignDataset(Dataset):
@@ -88,36 +49,6 @@ class SignDataset(Dataset):
 
     def __getitem__(self, idx: int):
         return self.features[idx], self.labels[idx]
-
-
-def normalize_keypoints(kpts: np.ndarray) -> np.ndarray:
-    """양어깨(인덱스 5, 6) 중심 및 어깨 너비 기준으로 좌표 정규화"""
-    normalized = kpts.copy()
-    for f in range(len(normalized)):
-        frame_data = normalized[f].reshape(17, 3)
-        left_shoulder = frame_data[5, :2]
-        right_shoulder = frame_data[6, :2]
-
-        if frame_data[5, 2] > 0.1 and frame_data[6, 2] > 0.1:
-            center = (left_shoulder + right_shoulder) / 2.0
-            scale = float(np.linalg.norm(left_shoulder - right_shoulder))
-            if scale < 1e-5:
-                scale = 1.0
-        else:
-            center = np.mean(frame_data[:, :2], axis=0)
-            scale = 1.0
-
-        frame_data[:, :2] = (frame_data[:, :2] - center) / scale
-        normalized[f] = frame_data.flatten()
-    return normalized
-
-
-def extract_features_with_velocity(kpts: np.ndarray) -> np.ndarray:
-    """정규화된 51차원 좌표에 프레임 간 속도(51차원)를 결합해 102차원 특징 생성"""
-    velocity = np.zeros_like(kpts)
-    if len(kpts) > 1:
-        velocity[1:] = kpts[1:] - kpts[:-1]
-    return np.concatenate([kpts, velocity], axis=-1)
 
 
 def load_and_process_merged_data() -> Tuple[List[np.ndarray], List[int], Dict[str, int]]:
@@ -201,17 +132,206 @@ def load_and_process_merged_data() -> Tuple[List[np.ndarray], List[int], Dict[st
     return features, labels, label2id
 
 
-def train_word_classifier():
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[*] 학습 디바이스: {device}")
+CACHE_DIR = PROCESSED_DATA_DIR / "feat_cache"
+CACHE_FEATURES_BIN = CACHE_DIR / "features.bin"
+CACHE_LABELS_BIN = CACHE_DIR / "labels.bin"
+CACHE_VIDEO_IDX_BIN = CACHE_DIR / "video_idx.bin"
+CACHE_VIDEOS_TXT = CACHE_DIR / "videos.txt"
+CACHE_INFO_JSON = CACHE_DIR / "info.json"
 
+VAL_SPLIT_RATIO = 0.2
+READ_CHUNK = 4096
+EARLY_STOPPING_PATIENCE = 5
+
+
+class CachedFeatureReader:
+    """features.bin을 seek + 순차 read로 블록만 RAM에 올리는 읽기 핸들.
+
+    np.memmap은 접근마다 페이지 폴트를 만든다. 캐시 5GB / 물리 RAM 여유 1GB 미만
+    / 캐시 디스크가 USB 외장 HDD인 환경에서는 폴트가 사실상 랜덤 접근으로 퍼져
+    학습이 늦어진다. seek 후 블록을 통째로 읽으면 구간당 순차 읽기 한 번이고,
+    페이지 캐시 의존도가 낮으며 사용 RAM도 블록 크기(약 50MB)로 제한된다.
+    """
+
+    BYTES_PER_SAMPLE = FIXED_SEQ_LEN * INPUT_DIM * 4
+
+    def __init__(self, path: Path, n_samples: int):
+        self.path = path
+        self.n_samples = int(n_samples)
+        self._handle = open(path, "rb")
+
+    def rows(self, lo: int, hi: int) -> np.ndarray:
+        """[lo, hi) 구간을 (hi-lo, FIXED_SEQ_LEN, INPUT_DIM) float32 배열로 읽는다."""
+        count = int(hi) - int(lo)
+        if count <= 0:
+            return np.empty((0, FIXED_SEQ_LEN, INPUT_DIM), dtype=np.float32)
+        self._handle.seek(int(lo) * self.BYTES_PER_SAMPLE)
+        blob = self._handle.read(count * self.BYTES_PER_SAMPLE)
+        if len(blob) != count * self.BYTES_PER_SAMPLE:
+            raise RuntimeError(f"캐시 읽기 길이 오류: {self.path} [{lo}, {hi})")
+        return np.frombuffer(blob, dtype=np.float32).reshape(count, FIXED_SEQ_LEN, INPUT_DIM)
+
+    def close(self) -> None:
+        self._handle.close()
+
+
+def load_feature_cache() -> Optional[Dict[str, object]]:
+    """build_feature_cache.py가 만든 디스크 캐시를 연다. 없거나 불일치하면 None."""
+    paths = (CACHE_FEATURES_BIN, CACHE_LABELS_BIN, CACHE_VIDEO_IDX_BIN, CACHE_VIDEOS_TXT, CACHE_INFO_JSON)
+    if not all(path.exists() for path in paths):
+        return None
+
+    try:
+        info = json.loads(CACHE_INFO_JSON.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[!] 캐시 info.json 읽기 실패: {exc}")
+        return None
+
+    n_samples = int(info.get("n_samples", 0))
+    if n_samples <= 0 or tuple(info.get("feature_shape", ())) != (FIXED_SEQ_LEN, INPUT_DIM):
+        print(f"[!] 캐시 형식이 현재 config와 불일치: {info}")
+        return None
+
+    labels = np.fromfile(CACHE_LABELS_BIN, dtype=np.int16)
+    video_idx = np.fromfile(CACHE_VIDEO_IDX_BIN, dtype=np.int32)
+    if len(labels) != n_samples or len(video_idx) != n_samples:
+        print("[!] 캐시 길이 불일치 -> 기존 RAM 방식으로 대체합니다.")
+        return None
+
+    expected_bytes = n_samples * FIXED_SEQ_LEN * INPUT_DIM * 4
+    actual_bytes = CACHE_FEATURES_BIN.stat().st_size
+    if actual_bytes < expected_bytes:
+        print(f"[!] 캐시 features.bin 크기 부족({actual_bytes} < {expected_bytes}) -> RAM 방식으로 대체합니다.")
+        return None
+
+    features = CachedFeatureReader(CACHE_FEATURES_BIN, n_samples)
+    num_classes = max(int(info.get("n_classes", 0)), int(labels.max()) + 1)
+
+    return {
+        "features": features,
+        "labels": labels,
+        "video_idx": video_idx,
+        "n_videos": len(CACHE_VIDEOS_TXT.read_text(encoding="utf-8").splitlines()),
+        "n_samples": n_samples,
+        "num_classes": num_classes,
+    }
+
+
+class CacheBatchIterator:
+    """features.bin을 연속 블록으로 읽어 배치를 만든다 (블록만 RAM에 올림).
+
+    영상 단위(평균 4샘플)로 잘라 읽으면 에폭당 11만 번의 작은 읽기가 생겨 GPU가
+    거의 놀면서 디스크 대기만 했다(실측 에폭 294초). 대신 id 목록을 "파일 구간
+    길이가 READ_CHUNK 이하"가 되도록 잘라 구간마다 순차 읽기 한 번으로 읽고,
+    RAM에 오른 블록 안에서 샘플 순서를 섞는다. 셔플 품질은 유지하고 읽기는 순차.
+    """
+
+    def __init__(self, features: CachedFeatureReader, labels: np.ndarray, sample_ids: np.ndarray,
+                 batch_size: int, shuffle: bool, seed: int):
+        self.features = features
+        self.labels = labels
+        self.sample_ids = np.sort(np.asarray(sample_ids, dtype=np.int64))
+        self.batch_size = int(batch_size)
+        self.shuffle = bool(shuffle)
+        self.seed = int(seed)
+        self.epoch = 0
+
+    def _read_regions(self) -> List[Tuple[int, int, np.ndarray]]:
+        """[(파일 시작, 파일 끝, 구간 id)] 읽기 단위를 만든다 (구간 길이는 READ_CHUNK 이하)."""
+        ids = self.sample_ids
+        regions: List[Tuple[int, int, np.ndarray]] = []
+        start = 0
+        total = len(ids)
+        while start < total:
+            end = min(start + READ_CHUNK, total)
+            while end - start > 1 and int(ids[end - 1]) - int(ids[start]) >= READ_CHUNK:
+                end = start + max(1, (end - start) // 2)
+            regions.append((int(ids[start]), int(ids[end - 1]) + 1, ids[start:end]))
+            start = end
+        return regions
+
+    def __iter__(self):
+        rng = np.random.default_rng(self.seed + self.epoch)
+        self.epoch += 1
+
+        regions = self._read_regions()
+        if self.shuffle:
+            rng.shuffle(regions)
+
+        carry_x: Optional[np.ndarray] = None
+        carry_y: Optional[np.ndarray] = None
+
+        for lo, hi, chunk_ids in regions:
+            rows = chunk_ids - lo
+            if self.shuffle:
+                rows = rows[rng.permutation(len(rows))]
+            block_x = np.ascontiguousarray(self.features.rows(lo, hi)[rows], dtype=np.float32)
+            block_y = self.labels[lo:hi][rows]
+
+            if carry_x is not None and len(carry_x):
+                block_x = np.concatenate((carry_x, block_x))
+                block_y = np.concatenate((carry_y, block_y))
+
+            usable = (len(block_x) // self.batch_size) * self.batch_size
+            for offset in range(0, usable, self.batch_size):
+                stop = offset + self.batch_size
+                yield (
+                    torch.from_numpy(np.ascontiguousarray(block_x[offset:stop])),
+                    torch.from_numpy(block_y[offset:stop].astype(np.int64)),
+                )
+
+            carry_x, carry_y = block_x[usable:], block_y[usable:]
+
+        if carry_x is not None and len(carry_x):
+            yield (
+                torch.from_numpy(np.ascontiguousarray(carry_x)),
+                torch.from_numpy(carry_y.astype(np.int64)),
+            )
+
+
+def prepare_data_sources():
+    """캐시가 있으면 디스크 기반(저메모리), 없으면 기존 JSON RAM 방식으로 데이터를 준비한다.
+
+    캐시 경로는 샘플이 아니라 영상 단위로 학습/검증을 분리한다. 한 영상의 여러 단어
+    구간이 학습과 검증에동시에 등장하는 누수를 막기 위한 목적이다.
+    """
+    cache = load_feature_cache()
+    if cache is not None:
+        features = cache["features"]
+        labels = cache["labels"]
+        video_idx = cache["video_idx"]
+
+        unique_videos = np.unique(video_idx)
+        rng = np.random.default_rng(RANDOM_SEED or 42)
+        shuffled_videos = rng.permutation(unique_videos)
+        n_val_videos = max(1, int(len(unique_videos) * VAL_SPLIT_RATIO))
+        val_videos = np.sort(shuffled_videos[:n_val_videos])
+
+        is_val = np.isin(video_idx, val_videos)
+        train_ids = np.nonzero(~is_val)[0]
+        val_ids = np.nonzero(is_val)[0]
+
+        leaked = np.intersect1d(np.unique(video_idx[train_ids]), np.unique(video_idx[val_ids]))
+        if len(leaked):
+            print(f"[!] 영상 분리 실패(누수 {len(leaked)}개) -> 캐시를 다시 빌드하세요.")
+            return None, None, 0
+
+        print(
+            f"[*] 디스크 캐시 사용: 샘플 {cache['n_samples']}개 | 영상 {cache['n_videos']}개 "
+            f"(학습 {len(unique_videos) - n_val_videos} / 검증 {n_val_videos}) | 클래스 {cache['num_classes']}개"
+        )
+        train_source = CacheBatchIterator(features, labels, train_ids, WORD_CLASSIFIER_BATCH_SIZE, True, RANDOM_SEED or 42)
+        val_source = CacheBatchIterator(features, labels, val_ids, WORD_CLASSIFIER_BATCH_SIZE, False, RANDOM_SEED or 42)
+        return train_source, val_source, cache["num_classes"]
+
+    print("[*] 캐시가 없어 JSON 전체 로드(RAM) 방식으로 진행합니다. (build_feature_cache.py 실행 권장)")
     features, labels, label2id = load_and_process_merged_data()
     if not features:
-        return
+        return None, None, 0
 
     full_dataset = SignDataset(features, labels)
     if len(full_dataset) >= 10:
-        val_size = max(1, int(len(full_dataset) * 0.2))
+        val_size = max(1, int(len(full_dataset) * VAL_SPLIT_RATIO))
         train_size = len(full_dataset) - val_size
         generator = torch.Generator().manual_seed(RANDOM_SEED or 42)
         train_dataset, val_dataset = random_split(full_dataset, [train_size, val_size], generator=generator)
@@ -220,17 +340,35 @@ def train_word_classifier():
 
     train_loader = DataLoader(train_dataset, batch_size=WORD_CLASSIFIER_BATCH_SIZE, shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=WORD_CLASSIFIER_BATCH_SIZE, shuffle=False) if val_dataset else None
+    return train_loader, val_loader, len(label2id)
 
-    model = SignLanguageClassifier(input_dim=INPUT_DIM, num_classes=len(label2id)).to(device)
+
+def train_word_classifier():
+    # GPU를 다른 프로그램이 대부분 점유한 경우를 대비해 환경 변수로 디바이스를 고를 수 있게 한다.
+    requested_device = os.environ.get("MT_DEVICE", "").strip()
+    if requested_device.startswith("cuda") and not torch.cuda.is_available():
+        print("[!] MT_DEVICE=cuda를 요구했지만 CUDA를 쓸 수 없어 cpu로 학습합니다.")
+        requested_device = "cpu"
+    device = torch.device(requested_device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    print(f"[*] 학습 디바이스: {device}")
+
+    train_source, val_source, num_classes = prepare_data_sources()
+    if num_classes == 0:
+        return
+
+    model = SignLanguageClassifier(input_dim=INPUT_DIM, num_classes=num_classes).to(device)
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE)
 
     best_acc = -1.0
+    stale_epochs = 0
+    learning_started = time.time()
     for epoch in range(1, WORD_CLASSIFIER_EPOCHS + 1):
+        epoch_started = time.time()
         model.train()
         total_loss, correct, total = 0.0, 0, 0
 
-        for batch_x, batch_y in train_loader:
+        for batch_x, batch_y in train_source:
             batch_x, batch_y = batch_x.to(device), batch_y.to(device)
             optimizer.zero_grad()
             outputs = model(batch_x)
@@ -242,31 +380,118 @@ def train_word_classifier():
             correct += (torch.argmax(outputs, dim=1) == batch_y).sum().item()
             total += batch_y.size(0)
 
+        if total == 0:
+            print("[!] 학습용 샘플이 없습니다.")
+            return
+
         train_loss = total_loss / total
         train_acc = (correct / total) * 100.0
 
-        if val_loader:
+        if val_source:
             model.eval()
             val_correct, val_total = 0, 0
             with torch.no_grad():
-                for vx, vy in val_loader:
+                for vx, vy in val_source:
                     vx, vy = vx.to(device), vy.to(device)
                     v_out = model(vx)
                     val_correct += (torch.argmax(v_out, dim=1) == vy).sum().item()
                     val_total += vy.size(0)
             val_acc = (val_correct / val_total) * 100.0
-            print(f"Epoch [{epoch:02d}/{WORD_CLASSIFIER_EPOCHS}] - Loss: {train_loss:.4f} | Train Acc: {train_acc:.2f}% | Val Acc: {val_acc:.2f}%")
             score_acc = val_acc
+            summary = f"Loss: {train_loss:.4f} | Train Acc: {train_acc:.2f}% | Val Acc: {val_acc:.2f}%"
         else:
-            print(f"Epoch [{epoch:02d}/{WORD_CLASSIFIER_EPOCHS}] - Loss: {train_loss:.4f} | Train Acc: {train_acc:.2f}%")
             score_acc = train_acc
+            summary = f"Loss: {train_loss:.4f} | Train Acc: {train_acc:.2f}%"
 
-        if score_acc >= best_acc:
+        improved = score_acc > best_acc
+        if improved:
             best_acc = score_acc
+            stale_epochs = 0
             torch.save(model.state_dict(), SIGN_MODEL_PATH)
+        else:
+            stale_epochs += 1
 
-    print(f"[v] 학습 완료 (최고 정확도: {best_acc:.2f}%) -> {SIGN_MODEL_PATH}")
+        marker = "  <- 최고" if improved else f"  (개선 없음 {stale_epochs})"
+        print(f"Epoch [{epoch:02d}/{WORD_CLASSIFIER_EPOCHS}] ({time.time() - epoch_started:.1f}s) - {summary}{marker}")
+
+        if val_source and stale_epochs >= EARLY_STOPPING_PATIENCE:
+            print(f"[*] 검증 정확도가 {EARLY_STOPPING_PATIENCE}에폭 동안 개선되지 않아 학습을 조기 중단합니다.")
+            break
+
+    print(f"[v] 학습 완료 (최고 정확도: {best_acc:.2f}% / 총 {time.time() - learning_started:.1f}s) -> {SIGN_MODEL_PATH}")
+
+
+def evaluate_word_model(report_path: Optional[Path] = None) -> float:
+    """저장된 글로스 분류기를 검증 세트(학습에 쓰지 않은 영상)로 평가한다.
+
+    전체 정확도만 보지 않고 클래스별 정확도를 보고한다. 어느 글로스가 데이터 부족
+    때문에 약한지 다음 데이터 수집·보정의 기준으로 쓸 수 있다.
+    """
+    if not SIGN_MODEL_PATH.exists():
+        print("[!] 평가할 모델(sign_word_model.pt)이 없습니다.")
+        return -1.0
+
+    requested_device = os.environ.get("MT_DEVICE", "").strip()
+    device = torch.device(requested_device or ("cuda" if torch.cuda.is_available() else "cpu"))
+
+    _, val_source, num_classes = prepare_data_sources()
+    if val_source is None:
+        print("[!] 검증 세트가 없어 평가할 수 없습니다.")
+        return -1.0
+
+    model = SignLanguageClassifier(input_dim=INPUT_DIM, num_classes=num_classes).to(device)
+    model.load_state_dict(torch.load(SIGN_MODEL_PATH, map_location=device))
+    model.eval()
+
+    id2name: Dict[int, str] = {}
+    if LABEL_MAP_PATH.exists():
+        with open(LABEL_MAP_PATH, "r", encoding="utf-8") as f:
+            id2name = {int(k): str(v) for k, v in json.load(f).items()}
+
+    correct = np.zeros(num_classes, dtype=np.int64)
+    support = np.zeros(num_classes, dtype=np.int64)
+    total_samples = 0
+
+    with torch.no_grad():
+        for batch_x, batch_y in val_source:
+            batch_x, batch_y = batch_x.to(device), batch_y.to(device)
+            preds = torch.argmax(model(batch_x), dim=1)
+            labels_np = batch_y.detach().cpu().numpy()
+            preds_np = preds.detach().cpu().numpy()
+            total_samples += len(labels_np)
+            support += np.bincount(labels_np, minlength=num_classes)
+            correct += np.bincount(labels_np[labels_np == preds_np], minlength=num_classes)
+
+    if total_samples == 0:
+        print("[!] 검증 샘플이 0개입니다.")
+        return -1.0
+
+    overall = float(correct.sum()) / total_samples * 100.0
+    rows = sorted(
+        (float(correct[i]) / support[i] * 100.0, int(support[i]), id2name.get(i, f"class{i}"))
+        for i in range(num_classes) if support[i] > 0
+    )
+
+    print(f"[v] 검증 정확도 {overall:.2f}% (샘플 {total_samples:,}개 / 평가 클래스 {len(rows)}개)")
+    print("[*] 가장 약한 10개")
+    for acc, count, name in rows[:10]:
+        print(f"    {name:<12} {acc:6.2f}%  (검증 {count}개)")
+    print("[*] 가장 강한 5개")
+    for acc, count, name in rows[-5:]:
+        print(f"    {name:<12} {acc:6.2f}%  (검증 {count}개)")
+    print(f"[*] 50% 미만 {sum(1 for acc, _, _ in rows if acc < 50.0)}개 / 90% 이상 {sum(1 for acc, _, _ in rows if acc >= 90.0)}개")
+
+    if report_path is None:
+        report_path = SIGN_MODEL_PATH.parent / "eval_report.txt"
+    lines = [f"overall_acc={overall:.2f}", f"val_samples={total_samples}", ""]
+    lines += [f"{name}\t{acc:.2f}\t{count}" for acc, count, name in rows]
+    report_path.write_text("\n".join(lines), encoding="utf-8")
+    print(f"[v] 클래스별 보고서 -> {report_path}")
+    return float(overall)
 
 
 if __name__ == "__main__":
-    train_word_classifier()
+    if len(sys.argv) > 1 and sys.argv[1] == "eval":
+        evaluate_word_model()
+    else:
+        train_word_classifier()
