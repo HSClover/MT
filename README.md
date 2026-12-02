@@ -4,11 +4,11 @@ Fold8을 포함한 Android 기기에서 전면 카메라 영상을 PC 추론 서
 
 ## Android 앱 빌드
 
-`android_app` 폴더를 Android Studio에서 열어 동기화한 뒤 실행하거나, Java 17과 Android SDK가 설치된 환경에서 다음 명령을 실행합니다.
+`android_app` 폴더를 Android Studio에서 열어 동기화한 뒤 실행하거나, Java 17과 Android SDK가 설치된 환경에서 다음 명령을 실행합니다. Gradle Wrapper가 Gradle 8.9를 자동으로 사용합니다.
 
-```powershell
+```sh
 cd android_app
-gradle assembleDebug
+./gradlew assembleDebug
 ```
 
 APK는 `android_app/app/build/outputs/apk/debug/app-debug.apk`에 생성됩니다. GitHub Actions의 **Build Android APK** 워크플로에서도 디버그 APK를 받을 수 있습니다.
