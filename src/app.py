@@ -40,9 +40,8 @@ HTML_TEMPLATE = """
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <title>iPad 수어 번역기</title>
+    <meta name="mobile-web-app-capable" content="yes">
+    <title>수어 번역기</title>
     <style>
         * { box-sizing: border-box; }
         body {
@@ -173,7 +172,7 @@ HTML_TEMPLATE = """
 
         async function startCameraAndSocket() {
             if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-                showError("⚠️ iPad Safari 보안 정책으로 인해 <b>https://</b> 주소로 접속해야 카메라가 켜집니다.<br>Windows PC에서 <code>ngrok http 8000</code> 실행 후 생성된 HTTPS 주소로 접속해 주세요.");
+                showError("⚠️ 브라우저 보안 정책으로 카메라에 접근할 수 없습니다. HTTPS 주소로 접속해 주세요.");
                 statusText.innerText = "HTTPS 연결 필요";
                 return;
             }
@@ -269,11 +268,11 @@ async def websocket_endpoint(websocket: WebSocket):
     detected_words: deque = deque(maxlen=5)
     frame_count = 0
 
-    print("[*] iPad 클라이언트 연결됨 - 영상 수신 대기 중")
+    print("[*] 클라이언트 연결됨 - 영상 수신 대기 중")
 
     try:
         while True:
-            # iPad로부터 JPEG 바이너리 프레임 수신
+            # 클라이언트로부터 JPEG 바이너리 프레임 수신
             img_bytes = await websocket.receive_bytes()
             np_arr = np.frombuffer(img_bytes, np.uint8)
             frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
@@ -292,7 +291,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 if kpts_obj.data is not None and len(kpts_obj.data) > 0:
                     kpts_data = kpts_obj.data[0].cpu().numpy()  # (17, 3)
                     kpt_vector = kpts_data.flatten()
-                    # 아이패드 화면 해상도에 무관하게 그릴 수 있도록 0~1 비율 좌표로 변환
+                    # 화면 해상도에 무관하게 그릴 수 있도록 0~1 비율 좌표로 변환
                     ui_keypoints = [
                         [round(float(pt[0]) / w, 4), round(float(pt[1]) / h, 4), round(float(pt[2]), 3)]
                         for pt in kpts_data
@@ -315,7 +314,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             detected_words.append(word)
                             refiner.push_word(word)
 
-            # 아이패드로 관절 좌표 및 번역 텍스트만 회신
+            # 관절 좌표 및 번역 텍스트 회신
             await websocket.send_json({
                 "keypoints": ui_keypoints,
                 "words": " ".join(detected_words),
@@ -323,7 +322,7 @@ async def websocket_endpoint(websocket: WebSocket):
             })
 
     except WebSocketDisconnect:
-        print("[*] iPad 클라이언트 연결 종료")
+        print("[*] 클라이언트 연결 종료")
     except Exception as e:
         print(f"[!] 처리 중 예외 발생: {e}")
     finally:
