@@ -1,8 +1,10 @@
 import sys
 import json
+import logging
+from contextlib import asynccontextmanager
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, AsyncGenerator, Dict, List
 
 import cv2
 import numpy as np
@@ -32,7 +34,19 @@ from src.modules import (
     AsyncSignRefiner,
 )
 
-app = FastAPI()
+logger = logging.getLogger("uvicorn.error")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+    logger.info("[SERVER] STATUS: ON")
+    try:
+        yield
+    finally:
+        logger.info("[SERVER] STATUS: OFF")
+
+
+app = FastAPI(lifespan=lifespan)
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -248,10 +262,14 @@ async def get():
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
+    client_host = websocket.client.host if websocket.client else "unknown"
+    logger.info("[APP] CONNECTED: %s", client_host)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     if not LABEL_MAP_PATH.exists() or not SIGN_MODEL_PATH.exists():
+        logger.error("[APP] CONNECTION REJECTED: model files missing (%s)", client_host)
         await websocket.close(code=1008, reason="Model file missing")
+        logger.info("[APP] DISCONNECTED: %s", client_host)
         return
 
     with open(LABEL_MAP_PATH, "r", encoding="utf-8") as f:
@@ -268,7 +286,7 @@ async def websocket_endpoint(websocket: WebSocket):
     detected_words: deque = deque(maxlen=5)
     frame_count = 0
 
-    print("[*] 클라이언트 연결됨 - 영상 수신 대기 중")
+    logger.info("[APP] VIDEO STREAM READY: %s", client_host)
 
     try:
         while True:
@@ -322,8 +340,9 @@ async def websocket_endpoint(websocket: WebSocket):
             })
 
     except WebSocketDisconnect:
-        print("[*] 클라이언트 연결 종료")
-    except Exception as e:
-        print(f"[!] 처리 중 예외 발생: {e}")
+        logger.info("[APP] DISCONNECTED: %s", client_host)
+    except Exception:
+        logger.exception("[APP] ERROR while processing connection: %s", client_host)
+        raise
     finally:
         refiner.stop()

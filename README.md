@@ -18,9 +18,9 @@ APK는 `android_app/app/build/outputs/apk/debug/app-debug.apk`에 생성됩니�
 PC와 휴대폰을 같은 네트워크에 연결하고, PC에서 서버를 실행합니다.
 
 ```powershell
-uvicorn src.app:app --host 0.0.0.0 --port 8000
+.\venv\Scripts\python.exe main.py --server --host 0.0.0.0 --port 8000
 ```
 
-Android 앱에서 PC의 로컬 IP 주소를 입력하고 연결합니다. Windows 방화벽에서 TCP 8000 포트의 인바운드 연결을 허용해야 합니다. 학습된 모델과 라벨 파일이 준비되어 있어야 서버가 추론을 시작할 수 있습니다.
+터미널에 서버 켜짐/꺼짐 상태와 Android 앱 연결/해제 로그가 표시됩니다. PC와 휴대폰을 같은 네트워크에 연결한 뒤 Android 앱 설정에 PC의 로컬 IP 주소와 포트 `8000`을 입력하세요. Windows 방화벽에서 TCP 8000 포트의 인바운드 연결을 허용해야 합니다. 학습된 모델과 라벨 파일이 준비되어 있어야 서버가 추론을 시작할 수 있습니다.
 
 앱 설정의 **관절 보기**를 켜면 카메라 화면에서 감지된 관절 오버레이를 실시간으로 확인할 수 있습니다. 이 옵션은 기기에 저장되며 기본값은 켜짐입니다.

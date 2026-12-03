@@ -1,3 +1,4 @@
+import argparse
 import sys
 import json
 from pathlib import Path
@@ -124,5 +125,24 @@ def run_realtime_system():
         cv2.destroyAllWindows()
 
 
+def run_server(host: str, port: int) -> None:
+    import uvicorn
+
+    print(f"[*] Server startup requested: {host}:{port}", flush=True)
+    uvicorn.run("src.app:app", host=host, port=port, log_level="info")
+
+
 if __name__ == "__main__":
-    run_realtime_system()
+    parser = argparse.ArgumentParser(description="수어 번역 PC 추론 서버 또는 로컬 웹캠 실행")
+    parser.add_argument("--server", action="store_true", help="Android 앱 연결용 WebSocket 서버 실행")
+    parser.add_argument("--host", default="0.0.0.0", help="서버 바인딩 주소 (기본: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8000, help="서버 포트 (기본: 8000)")
+    args = parser.parse_args()
+
+    if not 1 <= args.port <= 65535:
+        parser.error("--port는 1~65535 사이여야 합니다.")
+
+    if args.server:
+        run_server(args.host, args.port)
+    else:
+        run_realtime_system()
