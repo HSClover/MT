@@ -172,7 +172,9 @@ def run_server(host: str, port: int) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="수어 번역 PC 추론 서버 또는 로컬 웹캠 실행")
-    parser.add_argument("--server", action="store_true", help="Android 앱 연결용 WebSocket 서버 실행")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--server", action="store_true", help="Android 앱 연결용 터미널 서버 실행")
+    mode.add_argument("--gui", action="store_true", help="Android 앱 연결용 GUI 서버 실행")
     parser.add_argument("--host", default="0.0.0.0", help="서버 바인딩 주소 (기본: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8000, help="서버 포트 (기본: 8000)")
     args = parser.parse_args()
@@ -180,7 +182,11 @@ if __name__ == "__main__":
     if not 1 <= args.port <= 65535:
         parser.error("--port는 1~65535 사이여야 합니다.")
 
-    if args.server:
+    if args.gui:
+        from src.server_gui import run_server_gui
+
+        run_server_gui(args.host, args.port)
+    elif args.server:
         run_server(args.host, args.port)
     else:
         run_realtime_system()
