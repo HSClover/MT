@@ -1,3 +1,4 @@
+import os
 import sys
 import time
 import queue
@@ -33,17 +34,33 @@ class AsyncSignRefiner:
         self.worker_thread.start()
 
     def _load_kobart(self, model_name: str):
-        """로컬 파인튜닝 KoBART 또는 HuggingFace KoBART 로드 (실패 시 규칙 폴백)"""
+        """로컬 파인튜닝 KoBART만 사용한다.
+
+        사전학습만 된 기본 KoBART(gogamza/kobart-base-v2)은 글로스 열차를 자연어 문장으로
+        바꾸지 못하고 입력 단어를 반복만 출력한다. 그래서 파인튜닝 폴더
+        (models/kobart_sign_refiner)이 없을 때는 규칙 폴백으로 두고, 기본 모델 사용은
+        MT_REFINER_ALLOW_BASE_KOBART=1 로 명시적으로 켜는 것만 허용한다.
+        """
+        local_finetuned = MODELS_DIR / "kobart_sign_refiner"
+        allow_base = os.environ.get("MT_REFINER_ALLOW_BASE_KOBART", "").strip() == "1"
+
+        if local_finetuned.exists():
+            target_model = str(local_finetuned)
+        elif allow_base:
+            target_model = model_name
+        else:
+            print("[*] 파인튜닝 KoBART(models/kobart_sign_refiner)가 없어 규칙 기반 폴백으로 동작합니다.")
+            return
+
         try:
             from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 
-            local_finetuned = MODELS_DIR / "kobart_sign_refiner"
-            target_model = str(local_finetuned) if local_finetuned.exists() else model_name
-
+            # GPU에서는 fp16으로 로드해 VRAM 사용을 절반으로 줄인다 (CPU는 fp32 유지).
+            dtype = torch.float16 if self.device.type == "cuda" else torch.float32
             self.tokenizer = AutoTokenizer.from_pretrained(target_model)
-            self.model = AutoModelForSeq2SeqLM.from_pretrained(target_model).to(self.device)
+            self.model = AutoModelForSeq2SeqLM.from_pretrained(target_model, torch_dtype=dtype).to(self.device)
             self.model.eval()
-            print(f"[*] KoBART 문장 교정 모델 로드 완료: {target_model}")
+            print(f"[*] KoBART 문장 교정 모델 로드 완료: {target_model} ({dtype})")
         except Exception as e:
             print(f"[!] KoBART 로드 건너뜀 (규칙 기반 폴백 모드 동작): {e}")
             self.tokenizer = None
