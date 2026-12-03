@@ -25,7 +25,10 @@ FIXED_SEQ_LEN = 30
 INPUT_DIM = 102        # 17개 관절 x 3D(51) + 속도(51)
 SLIDING_WINDOW_SIZE = 30
 SLIDING_STEP = 5
-CONFIDENCE_THRESHOLD = 0.65
+# 실측으로 정한 값: word_extractor.py sweep 결과(검증 88,090개).
+# 0.65 -> 통과율 78.2%에 통과 단어 정확도 91.2%, 0.75 -> 통과율 72.1%에 93.4%.
+# 그 이상 올리면 사람1, 지시1#처럼 자주 쓰는 글로스가 25% 미만으로 잘려 통과 단어는 줄어도 문장이 비어 버린다.
+CONFIDENCE_THRESHOLD = 0.75
 
 WORD_CLASSIFIER_EPOCHS = 50
 WORD_CLASSIFIER_BATCH_SIZE = 256

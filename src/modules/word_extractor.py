@@ -22,6 +22,7 @@ from src.config import (
     MODELS_DIR,
     SIGN_MODEL_PATH,
     LABEL_MAP_PATH,
+    CONFIDENCE_THRESHOLD,
     FIXED_SEQ_LEN,
     INPUT_DIM,
     WORD_CLASSIFIER_EPOCHS,
@@ -490,8 +491,138 @@ def evaluate_word_model(report_path: Optional[Path] = None) -> float:
     return float(overall)
 
 
+def sweep_confidence_threshold(report_path: Optional[Path] = None) -> Dict[float, Tuple[float, float]]:
+    """실시간 추론의 신뢰도 게이트(CONFIDENCE_THRESHOLD)를 검증 세트에서 스윕한다.
+
+    main.py / app.py는 softmax 확률이 이 값 이상인 윈도우만 글로스로 통과시킨다. 게이트를
+    올리면 통과 단어가 줄지만 틀린 단어가 더 빨리 줄어든다. 통과율(coverage)과 정확도를
+    함께 재서 config 기본값을 실측으로 정할 수 있게 한다.
+    """
+    if not SIGN_MODEL_PATH.exists():
+        print("[!] 평가할 모델(sign_word_model.pt)이 없습니다.")
+        return {}
+
+    requested_device = os.environ.get("MT_DEVICE", "").strip()
+    device = torch.device(requested_device or ("cuda" if torch.cuda.is_available() else "cpu"))
+
+    _, val_source, num_classes = prepare_data_sources()
+    if val_source is None:
+        print("[!] 검증 세트가 없어 스윕할 수 없습니다.")
+        return {}
+
+    model = SignLanguageClassifier(input_dim=INPUT_DIM, num_classes=num_classes).to(device)
+    model.load_state_dict(torch.load(SIGN_MODEL_PATH, map_location=device))
+    model.eval()
+
+    id2name: Dict[int, str] = {}
+    if LABEL_MAP_PATH.exists():
+        with open(LABEL_MAP_PATH, "r", encoding="utf-8") as f:
+            id2name = {int(k): str(v) for k, v in json.load(f).items()}
+
+    conf_list: List[np.ndarray] = []
+    right_list: List[np.ndarray] = []
+    pred_list: List[np.ndarray] = []
+    label_list: List[np.ndarray] = []
+
+    with torch.no_grad():
+        for batch_x, batch_y in val_source:
+            logits = model(batch_x.to(device))
+            probs = torch.softmax(logits, dim=1)
+            conf, preds = torch.max(probs, dim=1)
+            conf_list.append(conf.detach().cpu().numpy())
+            pred_list.append(preds.detach().cpu().numpy())
+            labels_np = batch_y.detach().cpu().numpy()
+            label_list.append(labels_np)
+            right_list.append((preds.detach().cpu().numpy() == labels_np))
+
+    conf_all = np.concatenate(conf_list)
+    right_all = np.concatenate(right_list)
+    pred_all = np.concatenate(pred_list)
+    label_all = np.concatenate(label_list)
+    total = len(conf_all)
+    if total == 0:
+        return {}
+
+    thresholds = [
+        0.0, 0.30, 0.40, 0.50, 0.55, 0.60, CONFIDENCE_THRESHOLD,
+        0.68, 0.70, 0.72, 0.75, 0.78, 0.80, 0.82, 0.85, 0.88, 0.90, 0.95,
+    ]
+    results: Dict[float, Tuple[float, float]] = {}
+    print(f"[*] 신뢰도 스윕 (검증 {total:,}개, 모델 {SIGN_MODEL_PATH.name}, 디바이스 {device})")
+    print("    gate   통과율   통과한 단어 정확도   100단어 중 틀린 단어")
+    for t in thresholds:
+        keep = conf_all >= t
+        coverage = len(np.nonzero(keep)[0]) / total * 100.0
+        acc = float(right_all[keep].mean()) * 100.0 if keep.any() else 0.0
+        results[round(float(t), 3)] = (coverage, acc)
+        marker = "  <- 현재 config 값" if abs(t - CONFIDENCE_THRESHOLD) < 1e-9 else ""
+        wrong_per_100 = (100.0 - acc) if keep.any() else 0.0
+        print(f"    {t:4.2f}  {coverage:6.2f}%   {acc:8.2f}%          {wrong_per_100:6.2f}{marker}")
+
+    # 게이트가 특정 글로스를 과도하게 잘라내는지 확인한다(표본이 적은 클래스 불이익 점검).
+    # 전역 통과율만 보면 게이트를 끝까지 올리는 게 유리해 보이지만, 그렇게 보면 어떤 글로스는
+    # 아예 사라진다. 그래서 게이트마다 '통과율 25% 미만으로 떨어지는 글로스 수'를 함께 잰다.
+    support = np.bincount(label_all, minlength=num_classes)
+    gates = sorted(results.keys())
+    survival: Dict[float, Tuple[float, int, float]] = {}
+    for t in gates:
+        keep = conf_all >= t
+        kept_by_class = np.bincount(label_all[keep], minlength=num_classes)
+        rates = [float(kept_by_class[i]) / support[i] * 100.0 for i in range(num_classes) if support[i] >= 50]
+        starved = sum(1 for r in rates if r < 25.0)
+        median_rate = float(np.median(rates)) if rates else 0.0
+        survival[t] = (median_rate, starved, float(len(rates)))
+
+    print("    gate   글로스별 통과율 중간값   통과율 25% 미만 글로스 수")
+    for t in gates:
+        median_rate, starved, n_eval = survival[t]
+        marker = "  <- 현재 config 값" if abs(t - CONFIDENCE_THRESHOLD) < 1e-9 else ""
+        print(f"    {t:4.2f}        {median_rate:8.2f}%               {int(starved):>3}/{int(n_eval):.0f}{marker}")
+
+    # 권고: 전역 통과율 72% 이상, 통과율 25% 미만으로 떨어지는 글로스 3개 이하를 지키는 범위에서 정확도 최대.
+    # 통과율을 더 올리면 자주 쓰는 글로스(사람1, 지시1#)가 잘려나가 문장이 오히려 망가진다.
+    eligible = []
+    for t in gates:
+        cov, acc = results[t]
+        _, starved, n_eval = survival[t]
+        if cov >= 72.0 and starved <= 3:
+            eligible.append((acc, t))
+    if eligible:
+        best_acc, best_t = max(eligible)
+        cov_best, acc_best = results[best_t]
+        med_best, starved_best, _ = survival[best_t]
+        print(
+            f"[*] 권고: gate={best_t:.2f} (통과율 {cov_best:.2f}%, 정확도 {acc_best:.2f}%, "
+            f"글로스 통과율 중간값 {med_best:.1f}%, 25% 미만 {int(starved_best)}개)"
+        )
+
+    keep_rec = conf_all >= (max(eligible)[1] if eligible else CONFIDENCE_THRESHOLD)
+    kept_rec_by_class = np.bincount(label_all[keep_rec], minlength=num_classes)
+    ratios = [
+        (float(kept_rec_by_class[i]) / support[i] * 100.0, int(support[i]), id2name.get(i, f"class{i}"))
+        for i in range(num_classes) if support[i] >= 50
+    ]
+    ratios.sort()
+    print("[*] 권고 게이트에서 통과율이 가장 낮은 글로스 5개")
+    for ratio, count, name in ratios[:5]:
+        print(f"    {name:<12} 통과 {ratio:6.2f}%  (검증 {count}개)")
+
+    if report_path is None:
+        report_path = SIGN_MODEL_PATH.parent / "confidence_sweep.txt"
+    lines = [f"val_samples={total}", f"current_gate={CONFIDENCE_THRESHOLD}", ""]
+    for t in gates:
+        cov, acc = results[t]
+        med, starved, n_eval = survival[t]
+        lines.append(f"gate={t}\tcoverage={cov:.2f}\taccuracy={acc:.2f}\tmedian_class_pass={med:.2f}\tstarved={int(starved)}/{int(n_eval)}")
+    report_path.write_text("\n".join(lines), encoding="utf-8")
+    print(f"[*] 신뢰도 스윕 보고서 -> {report_path}")
+    return results
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "eval":
         evaluate_word_model()
+    elif len(sys.argv) > 1 and sys.argv[1] == "sweep":
+        sweep_confidence_threshold()
     else:
         train_word_classifier()

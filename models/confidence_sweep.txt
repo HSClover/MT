@@ -1,0 +1,20 @@
+val_samples=88090
+current_gate=0.75
+
+gate=0.0	coverage=100.00	accuracy=80.68	median_class_pass=100.00	starved=0/100
+gate=0.3	coverage=97.11	accuracy=82.43	median_class_pass=97.64	starved=0/100
+gate=0.4	coverage=93.05	accuracy=84.61	median_class_pass=93.74	starved=0/100
+gate=0.5	coverage=87.38	accuracy=87.32	median_class_pass=87.97	starved=0/100
+gate=0.55	coverage=84.17	accuracy=88.75	median_class_pass=84.60	starved=0/100
+gate=0.6	coverage=81.13	accuracy=89.99	median_class_pass=80.86	starved=0/100
+gate=0.68	coverage=76.36	accuracy=91.92	median_class_pass=74.57	starved=0/100
+gate=0.7	coverage=75.16	accuracy=92.35	median_class_pass=72.57	starved=2/100
+gate=0.72	coverage=73.97	accuracy=92.80	median_class_pass=70.99	starved=2/100
+gate=0.75	coverage=72.11	accuracy=93.44	median_class_pass=68.30	starved=2/100
+gate=0.78	coverage=70.16	accuracy=94.08	median_class_pass=66.30	starved=6/100
+gate=0.8	coverage=68.78	accuracy=94.47	median_class_pass=63.78	starved=7/100
+gate=0.82	coverage=67.45	accuracy=94.86	median_class_pass=61.32	starved=9/100
+gate=0.85	coverage=65.11	accuracy=95.52	median_class_pass=58.29	starved=10/100
+gate=0.88	coverage=62.46	accuracy=96.13	median_class_pass=56.05	starved=11/100
+gate=0.9	coverage=60.44	accuracy=96.55	median_class_pass=53.33	starved=12/100
+gate=0.95	coverage=53.69	accuracy=97.74	median_class_pass=44.47	starved=29/100
