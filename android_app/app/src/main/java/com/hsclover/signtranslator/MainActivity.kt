@@ -13,6 +13,7 @@ import android.util.Size
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
@@ -130,7 +131,12 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
-        overlayView = KeypointOverlay(this)
+        overlayView = KeypointOverlay(this).apply {
+            visibility = if (
+                getSharedPreferences(PREFERENCES, MODE_PRIVATE)
+                    .getBoolean(KEYPOINT_VIEW_KEY, true)
+            ) View.VISIBLE else View.GONE
+        }
         cameraContainer.addView(
             overlayView,
             FrameLayout.LayoutParams(
@@ -194,10 +200,20 @@ class MainActivity : AppCompatActivity() {
         connectButton = Button(this).apply {
             text = if (webSocket == null) "서버 연결" else "연결 해제"
         }
+        val keypointViewCheckBox = CheckBox(this).apply {
+            text = "관절 보기"
+            isChecked = preferences.getBoolean(KEYPOINT_VIEW_KEY, true)
+            setOnCheckedChangeListener { _, checked ->
+                preferences.edit().putBoolean(KEYPOINT_VIEW_KEY, checked).apply()
+                overlayView.visibility = if (checked) View.VISIBLE else View.GONE
+            }
+        }
 
         val dialogContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), dp(8))
+            addView(keypointViewCheckBox)
+            addView(label("카메라 미리보기 위에 감지된 관절 위치를 표시합니다."))
             addView(label("서버 IP"))
             addView(serverInput)
             addView(label("포트"))
@@ -494,6 +510,7 @@ class MainActivity : AppCompatActivity() {
         private const val PREFERENCES = "sign_translator"
         private const val SERVER_IP_KEY = "server_ip"
         private const val SERVER_PORT_KEY = "server_port"
+        private const val KEYPOINT_VIEW_KEY = "keypoint_view"
         private const val DEFAULT_SERVER_IP = "192.168.0.10"
         private const val DEFAULT_SERVER_PORT = "8000"
     }
