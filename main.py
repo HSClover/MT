@@ -1,9 +1,12 @@
 import argparse
-import sys
 import json
+import os
+import sys
+import time
 from pathlib import Path
 from collections import deque
-from typing import Any, Dict
+from threading import Event, Thread
+from typing import Any, Callable, Dict
 
 import cv2
 import numpy as np
@@ -30,6 +33,26 @@ from src.modules import (
     extract_features_with_velocity,
     AsyncSignRefiner,
 )
+
+
+def _listen_for_quit(on_quit: Callable[[], None]) -> None:
+    def request_quit() -> None:
+        print("[*] Quit requested.", flush=True)
+        on_quit()
+
+    if os.name == "nt" and sys.stdin.isatty():
+        import msvcrt
+
+        while True:
+            if msvcrt.kbhit() and msvcrt.getwch().lower() == "q":
+                request_quit()
+                return
+            time.sleep(0.05)
+
+    for line in sys.stdin:
+        if line.strip().lower() == "q":
+            request_quit()
+            return
 
 
 def draw_korean_text(img: np.ndarray, text: str, position: tuple, font_size: int = 22, color=(255, 255, 255)) -> np.ndarray:
@@ -70,10 +93,12 @@ def run_realtime_system():
     frame_buffer: deque = deque(maxlen=SLIDING_WINDOW_SIZE)
     detected_words_history: deque = deque(maxlen=5)
     frame_count = 0
+    quit_requested = Event()
+    Thread(target=_listen_for_quit, args=(quit_requested.set,), daemon=True).start()
 
-    print("[*] 실시간 수어 인식 시작 (종료: 'q')")
+    print("[*] 실시간 수어 인식 시작 (미리보기 창 또는 터미널에서 q로 종료)")
     try:
-        while True:
+        while not quit_requested.is_set():
             ret, frame = cap.read()
             if not ret or frame is None:
                 break
@@ -129,7 +154,20 @@ def run_server(host: str, port: int) -> None:
     import uvicorn
 
     print(f"[*] Server startup requested: {host}:{port}", flush=True)
-    uvicorn.run("src.app:app", host=host, port=port, log_level="info")
+    server = uvicorn.Server(
+        uvicorn.Config("src.app:app", host=host, port=port, log_level="info")
+    )
+
+    def request_server_shutdown() -> None:
+        server.should_exit = True
+
+    print("[*] Press q in this terminal to stop the server (Ctrl+C also works).", flush=True)
+    Thread(
+        target=_listen_for_quit,
+        args=(request_server_shutdown,),
+        daemon=True,
+    ).start()
+    server.run()
 
 
 if __name__ == "__main__":
