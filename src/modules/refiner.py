@@ -14,6 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import LLM_MODEL_NAME, MODELS_DIR
+from src.modules.gloss_text import gloss_surface
 
 
 class AsyncSignRefiner:
@@ -67,7 +68,11 @@ class AsyncSignRefiner:
             self.model = None
 
     def push_word(self, word: str):
-        self.word_queue.put(word)
+        """분류기는 동음이의 번호가 붙은 id('주다1', '지시1#')를 내준다.
+        문장을 만들 때는 뜻만 쓴다('주다', '지시'). 의미 숫자('1층', '6시30분')는 보존한다."""
+        surface = gloss_surface(word)
+        if surface:
+            self.word_queue.put(surface)
 
     def get_sentence(self) -> str:
         with self._lock:

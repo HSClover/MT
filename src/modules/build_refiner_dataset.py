@@ -26,6 +26,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import PROCESSED_DATA_DIR, LABEL_MAP_PATH
+from src.modules.gloss_text import gloss_surface as gloss_surface_of
 from src.modules.build_feature_cache import (
     MERGED_JSON_PATH,
     gestures_of,
@@ -43,13 +44,12 @@ MIN_REF_CHARS = 5
 MAX_REF_CHARS = 120
 RANDOM_SEED = 42
 
-GLOSS_SUFFIX_RE = re.compile(r"[0-9#]+$")
 HANGUL_RE = re.compile(r"[가-힣]")
 
 
 def gloss_surface(gloss_id: str) -> str:
-    """'불가능3', '지시1#' -> '불가능', '지시' (모델 입력은 사전형 표기만 쓴다)."""
-    return GLOSS_SUFFIX_RE.sub("", gloss_id).strip()
+    """동음이의 번호를 떼어 사전 표기로 만든다 (gloss_text 규칙을 실시간 파이프라인과 공유)."""
+    return gloss_surface_of(gloss_id)
 
 
 def ordered_glosses(item: dict) -> List[str]:
@@ -79,7 +79,15 @@ def build_pair(item: dict) -> Optional[Tuple[str, str, List[str]]]:
     glosses = ordered_glosses(item)
     if len(glosses) < MIN_GLOSSES or len(glosses) > MAX_GLOSSES:
         return None
-    src = " ".join(gloss_surface(g) for g in glosses)
+
+    # 사전 표기로 바꾼 뒤 연속 중복을 접는다('지시1' + '지시1#' -> '지시' 한 번).
+    collapsed: List[str] = []
+    for gloss in glosses:
+        surface = gloss_surface(gloss)
+        if surface and (not collapsed or collapsed[-1] != surface):
+            collapsed.append(surface)
+
+    src = " ".join(collapsed)
     if not HANGUL_RE.search(src):
         return None
     return src, ref, glosses
