@@ -9,4 +9,4 @@ __pycache__/
 .gradle/
 /models/eval_report.txt
 /models/*.before_cache.json
-/models/kobart_sign_refiner/
+/models/kobart_sign_refiner/*.task
