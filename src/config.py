@@ -12,8 +12,8 @@ WEIGHTS_DIR = MODELS_DIR  # 하위 호환용 별칭
 YOLO_MODEL_PATH = MODELS_DIR / "yolov8x-pose.pt"
 SIGN_MODEL_PATH = MODELS_DIR / "sign_word_model.pt"
 LABEL_MAP_PATH = MODELS_DIR / "label_map.json"
-HAND_LANDMARKER_PATH = MODELS_DIR / "hand_landmarker.task"
-POSE_LANDMARKER_PATH = MODELS_DIR / "pose_landmarker_full.task"
+# 키포인트 추출은 Ultralytics 하나로 통일했다. MediaPipe landmarker 경로는 사용하는 코드가 없어 제거했다.
+# (models/hand_landmarker.task, models/pose_landmarker_full.task 파일은 남은 데이터에만 쓰인다.)
 
 # 3. 1단계 (Tracker) 옵션
 MAX_SAMPLES = 100      # 무작위 추출 영상 개수 (전체 처리 시 None)

@@ -59,7 +59,7 @@ class AsyncSignRefiner:
             # GPU에서는 fp16으로 로드해 VRAM 사용을 절반으로 줄인다 (CPU는 fp32 유지).
             dtype = torch.float16 if self.device.type == "cuda" else torch.float32
             self.tokenizer = AutoTokenizer.from_pretrained(target_model)
-            self.model = AutoModelForSeq2SeqLM.from_pretrained(target_model, torch_dtype=dtype).to(self.device)
+            self.model = AutoModelForSeq2SeqLM.from_pretrained(target_model, dtype=dtype).to(self.device)
             self.model.eval()
             print(f"[*] KoBART 문장 교정 모델 로드 완료: {target_model} ({dtype})")
         except Exception as e:
