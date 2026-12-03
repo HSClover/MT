@@ -77,6 +77,37 @@ def choose_batch_size(free_mb: float) -> int:
     return 1
 
 
+ADAPTER_DIR = MODELS_DIR / "kobart_refiner_adapter"
+LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "out_proj"]
+
+
+def build_lora_model(model, args: argparse.Namespace):
+    """기본 모델은 얼리고 LoRA 어댑터만 학습한다(기울기·AdamW 상태가 1GB -> 수십 MB)."""
+    try:
+        from peft import LoraConfig, get_peft_model
+    except ImportError:
+        print("[!] peft가 없어 전체 파인튜닝으로 진행합니다 (pip install peft 권장)")
+        return model, False
+
+    try:
+        config = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=0.05,
+            bias="none",
+            target_modules=LORA_TARGETS,
+        )
+        model = get_peft_model(model, config)
+    except Exception as exc:
+        print(f"[!] LoRA 적용 실패, 전체 파인튜닝으로 계속: {exc}")
+        return model, False
+
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in model.parameters())
+    print(f"[*] LoRA 어댑터 학습 (학습 대상 {trainable:,} / 전체 {total:,} = {trainable / total * 100:.2f}%)")
+    return model, True
+
+
 def apply_freezing(model, layers: int) -> Tuple[int, int]:
     """실패해도 학습은 계속된다: 동결은 메모리 절감 수단이지 필수 조건이 아니다."""
     try:
@@ -139,9 +170,13 @@ def train(args: argparse.Namespace) -> None:
         used_mb = torch.cuda.memory_allocated() / 1048576.0
         print(f"[*] 모델 로드 후 실제 사용 {used_mb:.0f}MiB / 남은 여유 {measure_free_vram_mb():.0f}MiB")
 
-    frozen, trainable = apply_freezing(model, args.freeze_encoder)
-    if frozen:
-        print(f"[*] 인코더 앞 {args.freeze_encoder}레이어 동결 ({frozen:,} 파라미터) / 학습 대상 {trainable:,}")
+    lora_mode = False
+    if args.lora:
+        model, lora_mode = build_lora_model(model, args)
+    if not lora_mode:
+        frozen, trainable = apply_freezing(model, args.freeze_encoder)
+        if frozen:
+            print(f"[*] 인코더 앞 {args.freeze_encoder}레이어 동결 ({frozen:,} 파라미터) / 학습 대상 {trainable:,}")
 
     train_rows = PairDataset(TRAIN_JSONL, args.limit)
     val_rows = PairDataset(VAL_JSONL, args.val_limit)
@@ -212,10 +247,22 @@ def train(args: argparse.Namespace) -> None:
 
         if val_loss < best_val:
             best_val = val_loss
-            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-            model.save_pretrained(OUTPUT_DIR)
-            tokenizer.save_pretrained(OUTPUT_DIR)
-            print(f"[v] 최고 검증 loss {best_val:.4f} 저장 -> {OUTPUT_DIR}")
+            save_dir = ADAPTER_DIR if lora_mode else OUTPUT_DIR
+            save_dir.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(save_dir)
+            tokenizer.save_pretrained(save_dir)
+            print(f"[v] 최고 검증 loss {best_val:.4f} 저장 -> {save_dir}")
+
+    if lora_mode and best_val < float("inf"):
+        # 최고 어댑터를 기본 모델에 합쳐서 refiner가 추가 라이브러리 없이 읽을 수 있게 한다.
+        from peft import PeftModel
+
+        merged = PeftModel.from_pretrained(AutoModelForSeq2SeqLM.from_pretrained(args.base), ADAPTER_DIR)
+        merged = merged.merge_and_unload()
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        merged.save_pretrained(OUTPUT_DIR)
+        tokenizer.save_pretrained(OUTPUT_DIR)
+        print(f"[v] LoRA 어댑터를 기본 모델에 통합 저장 -> {OUTPUT_DIR}")
 
     print(f"[v] 파인튜닝 완료 (총 {time.time() - started:.1f}s / 검증 loss {best_val:.4f}) -> {OUTPUT_DIR}")
 
@@ -229,9 +276,13 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--batch-size", dest="batch_size", type=int, default=4)
     parser.add_argument("--grad-accum", dest="grad_accum", type=int, default=8)
-    parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--max-src", dest="max_src", type=int, default=64)
     parser.add_argument("--max-ref", dest="max_ref", type=int, default=64)
+    parser.add_argument("--lora", action="store_true", default=True, help="LoRA 어댑터만 학습 (기본)")
+    parser.add_argument("--full-finetune", dest="lora", action="store_false", help="전체 파라미터 학습 (VRAM 여유 있을 때)")
+    parser.add_argument("--lora-r", dest="lora_r", type=int, default=16)
+    parser.add_argument("--lora-alpha", dest="lora_alpha", type=int, default=32)
     parser.add_argument("--freeze-encoder", dest="freeze_encoder", type=int, default=4)
     parser.add_argument("--log-every", dest="log_every", type=int, default=100)
     parser.add_argument("--eval-samples", dest="eval_samples", type=int, default=60)
