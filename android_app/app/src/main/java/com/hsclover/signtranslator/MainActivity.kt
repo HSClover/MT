@@ -67,6 +67,18 @@ class MainActivity : AppCompatActivity() {
         if (granted) startCamera() else setStatus("카메라 권한이 필요합니다")
     }
 
+    private fun parseHandLandmarks(points: org.json.JSONArray?): List<FloatArray> {
+        if (points == null) return emptyList()
+        return (0 until points.length()).mapNotNull { index ->
+            val point = points.optJSONArray(index) ?: return@mapNotNull null
+            if (point.length() < 2) null else floatArrayOf(
+                point.optDouble(0).toFloat(),
+                point.optDouble(1).toFloat(),
+                1f
+            )
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.rgb(15, 23, 42)
@@ -213,7 +225,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), dp(8))
             addView(keypointViewCheckBox)
-            addView(label("카메라 미리보기 위에 감지된 관절 위치를 표시합니다."))
+            addView(label("카메라 미리보기 위에 몸과 손가락 관절을 표시합니다."))
             addView(label("서버 IP"))
             addView(serverInput)
             addView(label("포트"))
@@ -319,8 +331,14 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                     }
+                    val hands = json.optJSONObject("hands")
+                    val parsedHands = listOf(
+                        parseHandLandmarks(hands?.optJSONArray("left")),
+                        parseHandLandmarks(hands?.optJSONArray("right"))
+                    )
                     runOnUiThread {
                         overlayView.setKeypoints(parsedPoints)
+                        overlayView.setHands(parsedHands)
                         wordsView.text = json.optString("words").ifBlank { "대기 중..." }
                         sentenceView.text = json.optString("sentence")
                             .ifBlank { "수어 동작을 시작하면 문장이 생성됩니다." }
@@ -362,6 +380,7 @@ class MainActivity : AppCompatActivity() {
         if (::portInput.isInitialized) portInput.isEnabled = true
         if (::connectButton.isInitialized) connectButton.text = "서버 연결"
         overlayView.setKeypoints(emptyList())
+        overlayView.setHands(emptyList())
         setStatus("연결 끊김")
     }
 
@@ -443,6 +462,11 @@ class MainActivity : AppCompatActivity() {
         private val edges = arrayOf(
             5 to 6, 5 to 7, 7 to 9, 6 to 8, 8 to 10, 5 to 11, 6 to 12, 11 to 12
         )
+        private val handEdges = arrayOf(
+            0 to 1, 1 to 2, 2 to 3, 3 to 4, 0 to 5, 5 to 6, 6 to 7, 7 to 8,
+            5 to 9, 9 to 10, 10 to 11, 11 to 12, 9 to 13, 13 to 14, 14 to 15,
+            15 to 16, 13 to 17, 17 to 18, 18 to 19, 19 to 20, 0 to 17
+        )
         private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.CYAN
             strokeWidth = 3f
@@ -452,23 +476,63 @@ class MainActivity : AppCompatActivity() {
             style = Paint.Style.FILL
         }
         private var keypoints: List<FloatArray> = emptyList()
+        private var hands: List<List<FloatArray>> = emptyList()
 
         fun setKeypoints(points: List<FloatArray>) {
             keypoints = points
             invalidate()
         }
 
+        fun setHands(points: List<List<FloatArray>>) {
+            hands = points
+            invalidate()
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (keypoints.size < 17) return
             val scale = previewScale()
             val offsetX = (width - scale * SOURCE_WIDTH) / 2f
             val offsetY = (height - scale * SOURCE_HEIGHT) / 2f
 
-            for ((first, second) in edges) {
-                val a = keypoints[first]
-                val b = keypoints[second]
-                if (a[2] > 0.45f && b[2] > 0.45f) {
+            if (keypoints.size >= 17) {
+                for ((first, second) in edges) {
+                    val a = keypoints[first]
+                    val b = keypoints[second]
+                    if (a[2] > 0.45f && b[2] > 0.45f) {
+                        canvas.drawLine(
+                            offsetX + a[0] * SOURCE_WIDTH * scale,
+                            offsetY + a[1] * SOURCE_HEIGHT * scale,
+                            offsetX + b[0] * SOURCE_WIDTH * scale,
+                            offsetY + b[1] * SOURCE_HEIGHT * scale,
+                            linePaint
+                        )
+                    }
+                }
+                keypoints.forEachIndexed { index, point ->
+                    if (point[2] > 0.45f) {
+                        pointPaint.color = if (index == 9 || index == 10) {
+                            Color.rgb(244, 63, 94)
+                        } else {
+                            Color.rgb(74, 222, 128)
+                        }
+                        canvas.drawCircle(
+                            offsetX + point[0] * SOURCE_WIDTH * scale,
+                            offsetY + point[1] * SOURCE_HEIGHT * scale,
+                            if (index == 9 || index == 10) 7f else 5f,
+                            pointPaint
+                        )
+                    }
+                }
+            }
+
+            hands.forEachIndexed { handIndex, hand ->
+                if (hand.size != 21) return@forEachIndexed
+                val color = if (handIndex == 0) Color.rgb(251, 146, 60) else Color.rgb(192, 132, 252)
+                linePaint.color = color
+                pointPaint.color = color
+                for ((first, second) in handEdges) {
+                    val a = hand[first]
+                    val b = hand[second]
                     canvas.drawLine(
                         offsetX + a[0] * SOURCE_WIDTH * scale,
                         offsetY + a[1] * SOURCE_HEIGHT * scale,
@@ -477,22 +541,16 @@ class MainActivity : AppCompatActivity() {
                         linePaint
                     )
                 }
-            }
-            keypoints.forEachIndexed { index, point ->
-                if (point[2] > 0.45f) {
-                    pointPaint.color = if (index == 9 || index == 10) {
-                        Color.rgb(244, 63, 94)
-                    } else {
-                        Color.rgb(74, 222, 128)
-                    }
+                hand.forEach { point ->
                     canvas.drawCircle(
                         offsetX + point[0] * SOURCE_WIDTH * scale,
                         offsetY + point[1] * SOURCE_HEIGHT * scale,
-                        if (index == 9 || index == 10) 7f else 5f,
+                        3.5f,
                         pointPaint
                     )
                 }
             }
+            linePaint.color = Color.CYAN
         }
 
         private fun previewScale(): Float = maxOf(

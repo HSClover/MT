@@ -4,7 +4,7 @@ Fold8을 포함한 Android 기기에서 전면 카메라 영상을 PC 추론 서
 
 ## Android 앱 빌드
 
-`android_app` 폴더를 Android Studio에서 열어 동기화한 뒤 실행하거나, Java 17과 Android SDK가 설치된 환경에서 다음 명령을 실행합니다. Gradle Wrapper가 Gradle 8.9를 자동으로 사용합니다.
+`android_app` 폴더를 Android Studio에서 열어 동기화한 뒤 실행하거나, Java 17과 Android SDK가 설치된 환경에서 다음 명령을 실행합니다. Gradle Wrapper가 Gradle 9.6을 자동으로 사용합니다.
 
 ```sh
 cd android_app
@@ -29,4 +29,45 @@ PC와 휴대폰을 같은 네트워크에 연결하고, PC에서 서버를 실�
 .\venv\Scripts\python.exe main.py --gui
 ```
 
+웹캠 인식과 Android 서버를 선택해 실행·중지하려면 통합 GUI 런처를 실행합니다.
+
+```powershell
+.\venv\Scripts\python.exe main_gui.py
+```
+
 앱 설정의 **관절 보기**를 켜면 카메라 화면에서 감지된 관절 오버레이를 실시간으로 확인할 수 있습니다. 이 옵션은 기기에 저장되며 기본값은 켜짐입니다.
+
+## 손가락 랜드마크 모델 준비
+
+손가락을 포함한 손 관절 분석에는 MediaPipe Hand Landmarker 모델 파일이 필요합니다. 저장소에는 모델 파일을 포함하지 않으므로 PC에서 한 번 다운로드합니다.
+
+```powershell
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+Invoke-WebRequest `
+  -Uri "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task" `
+  -OutFile "models\hand_landmarker.task"
+```
+
+MediaPipe 의존성은 `requirements.txt`에 고정되어 있습니다. 가상 환경에 적용한 뒤 새 손 랜드마크 데이터를 추출하고 손 인식 모델을 학습해야 합니다.
+
+## 손 인식 모델 생성 및 실행
+
+기존 몸 관절 데이터와 `models\label_map.json`이 준비된 상태에서 다음 순서로 실행합니다. 손 랜드마크는 별도 sidecar와 캐시에 저장되므로 기존 몸 관절 데이터·캐시는 덮어쓰지 않습니다.
+
+```powershell
+.\venv\Scripts\python.exe src\modules\hand_tracker.py
+.\venv\Scripts\python.exe src\modules\build_feature_cache.py --hand-aware
+.\venv\Scripts\python.exe src\modules\word_extractor.py train --hand-aware
+.\venv\Scripts\python.exe src\modules\word_extractor.py eval --hand-aware
+```
+
+손 캐시는 몸 전용 캐시의 전역 영상 인덱스를 유지해 같은 학습/검증 분할을 사용합니다. 원본 MP4가 없는 영상은 손 랜드마크를 추출할 수 없으므로 손 캐시에서 제외되고, 검증 표본 수도 그만큼 줄어듭니다.
+
+학습이 끝나고 검증을 확인한 뒤 손 인식 서버를 실행합니다. 이 모드에서 손이 하나도 검출되지 않은 프레임은 단어 예측을 억제하며, 새 손 인식 체크포인트나 MediaPipe 모델 파일이 없으면 기존 몸 모델로 대체하지 않고 연결을 거부합니다.
+
+```powershell
+$env:MT_HAND_AWARE = "1"
+.\venv\Scripts\python.exe main.py --server --host 0.0.0.0 --port 8000
+```
+
+GUI 서버도 동일한 환경 변수를 사용합니다. Android 앱의 **관절 보기**에는 몸 관절과 검출된 손가락 21점 뼈대가 표시됩니다.

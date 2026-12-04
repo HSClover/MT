@@ -1,3 +1,4 @@
+import argparse
 import sys
 import json
 import os
@@ -30,6 +31,7 @@ from src.config import (
     LEARNING_RATE,
     RANDOM_SEED,
 )
+from src.modules.hand_config import HAND_FEATURE_CACHE_DIR, HAND_INPUT_DIM, HAND_SIGN_MODEL_PATH
 
 MERGED_JSON_PATH = PROCESSED_DATA_DIR / "merged_nikl_data.json"
 HIDDEN_DIM = 128
@@ -139,6 +141,11 @@ CACHE_LABELS_BIN = CACHE_DIR / "labels.bin"
 CACHE_VIDEO_IDX_BIN = CACHE_DIR / "video_idx.bin"
 CACHE_VIDEOS_TXT = CACHE_DIR / "videos.txt"
 CACHE_INFO_JSON = CACHE_DIR / "info.json"
+HAND_CACHE_FEATURES_BIN = HAND_FEATURE_CACHE_DIR / "features.bin"
+HAND_CACHE_LABELS_BIN = HAND_FEATURE_CACHE_DIR / "labels.bin"
+HAND_CACHE_VIDEO_IDX_BIN = HAND_FEATURE_CACHE_DIR / "video_idx.bin"
+HAND_CACHE_VIDEOS_TXT = HAND_FEATURE_CACHE_DIR / "videos.txt"
+HAND_CACHE_INFO_JSON = HAND_FEATURE_CACHE_DIR / "info.json"
 
 VAL_SPLIT_RATIO = 0.2
 READ_CHUNK = 4096
@@ -154,67 +161,84 @@ class CachedFeatureReader:
     페이지 캐시 의존도가 낮으며 사용 RAM도 블록 크기(약 50MB)로 제한된다.
     """
 
-    BYTES_PER_SAMPLE = FIXED_SEQ_LEN * INPUT_DIM * 4
-
-    def __init__(self, path: Path, n_samples: int):
+    def __init__(self, path: Path, n_samples: int, input_dim: int = INPUT_DIM):
         self.path = path
         self.n_samples = int(n_samples)
+        self.input_dim = int(input_dim)
+        self.bytes_per_sample = FIXED_SEQ_LEN * self.input_dim * 4
         self._handle = open(path, "rb")
 
     def rows(self, lo: int, hi: int) -> np.ndarray:
         """[lo, hi) 구간을 (hi-lo, FIXED_SEQ_LEN, INPUT_DIM) float32 배열로 읽는다."""
         count = int(hi) - int(lo)
         if count <= 0:
-            return np.empty((0, FIXED_SEQ_LEN, INPUT_DIM), dtype=np.float32)
-        self._handle.seek(int(lo) * self.BYTES_PER_SAMPLE)
-        blob = self._handle.read(count * self.BYTES_PER_SAMPLE)
-        if len(blob) != count * self.BYTES_PER_SAMPLE:
+            return np.empty((0, FIXED_SEQ_LEN, self.input_dim), dtype=np.float32)
+        self._handle.seek(int(lo) * self.bytes_per_sample)
+        blob = self._handle.read(count * self.bytes_per_sample)
+        if len(blob) != count * self.bytes_per_sample:
             raise RuntimeError(f"캐시 읽기 길이 오류: {self.path} [{lo}, {hi})")
-        return np.frombuffer(blob, dtype=np.float32).reshape(count, FIXED_SEQ_LEN, INPUT_DIM)
+        return np.frombuffer(blob, dtype=np.float32).reshape(count, FIXED_SEQ_LEN, self.input_dim)
 
     def close(self) -> None:
         self._handle.close()
 
 
-def load_feature_cache() -> Optional[Dict[str, object]]:
+def load_feature_cache(hand_aware: bool = False) -> Optional[Dict[str, object]]:
     """build_feature_cache.py가 만든 디스크 캐시를 연다. 없거나 불일치하면 None."""
-    paths = (CACHE_FEATURES_BIN, CACHE_LABELS_BIN, CACHE_VIDEO_IDX_BIN, CACHE_VIDEOS_TXT, CACHE_INFO_JSON)
-    if not all(path.exists() for path in paths):
+    if hand_aware:
+        cache_paths = (
+            HAND_CACHE_FEATURES_BIN,
+            HAND_CACHE_LABELS_BIN,
+            HAND_CACHE_VIDEO_IDX_BIN,
+            HAND_CACHE_VIDEOS_TXT,
+            HAND_CACHE_INFO_JSON,
+        )
+        input_dim = HAND_INPUT_DIM
+    else:
+        cache_paths = (CACHE_FEATURES_BIN, CACHE_LABELS_BIN, CACHE_VIDEO_IDX_BIN, CACHE_VIDEOS_TXT, CACHE_INFO_JSON)
+        input_dim = INPUT_DIM
+    if not all(path.exists() for path in cache_paths):
         return None
 
     try:
-        info = json.loads(CACHE_INFO_JSON.read_text(encoding="utf-8"))
+        info = json.loads(cache_paths[4].read_text(encoding="utf-8"))
     except Exception as exc:
         print(f"[!] 캐시 info.json 읽기 실패: {exc}")
         return None
 
     n_samples = int(info.get("n_samples", 0))
-    if n_samples <= 0 or tuple(info.get("feature_shape", ())) != (FIXED_SEQ_LEN, INPUT_DIM):
+    if (
+        n_samples <= 0
+        or tuple(info.get("feature_shape", ())) != (FIXED_SEQ_LEN, input_dim)
+        or bool(info.get("hand_aware", False)) != hand_aware
+    ):
         print(f"[!] 캐시 형식이 현재 config와 불일치: {info}")
         return None
 
-    labels = np.fromfile(CACHE_LABELS_BIN, dtype=np.int16)
-    video_idx = np.fromfile(CACHE_VIDEO_IDX_BIN, dtype=np.int32)
+    labels = np.fromfile(cache_paths[1], dtype=np.int16)
+    video_idx = np.fromfile(cache_paths[2], dtype=np.int32)
     if len(labels) != n_samples or len(video_idx) != n_samples:
         print("[!] 캐시 길이 불일치 -> 기존 RAM 방식으로 대체합니다.")
         return None
 
-    expected_bytes = n_samples * FIXED_SEQ_LEN * INPUT_DIM * 4
-    actual_bytes = CACHE_FEATURES_BIN.stat().st_size
+    expected_bytes = n_samples * FIXED_SEQ_LEN * input_dim * 4
+    actual_bytes = cache_paths[0].stat().st_size
     if actual_bytes < expected_bytes:
-        print(f"[!] 캐시 features.bin 크기 부족({actual_bytes} < {expected_bytes}) -> RAM 방식으로 대체합니다.")
+        print(f"[!] 캐시 features.bin 크기 부족({actual_bytes} < {expected_bytes})")
         return None
 
-    features = CachedFeatureReader(CACHE_FEATURES_BIN, n_samples)
+    features = CachedFeatureReader(cache_paths[0], n_samples, input_dim)
     num_classes = max(int(info.get("n_classes", 0)), int(labels.max()) + 1)
 
     return {
         "features": features,
         "labels": labels,
         "video_idx": video_idx,
-        "n_videos": len(CACHE_VIDEOS_TXT.read_text(encoding="utf-8").splitlines()),
+        "n_videos": int(info.get("n_videos", 0)),
+        "split_n_videos": int(info.get("split_n_videos", info.get("n_videos", 0))),
         "n_samples": n_samples,
         "num_classes": num_classes,
+        "input_dim": input_dim,
     }
 
 
@@ -290,22 +314,23 @@ class CacheBatchIterator:
             )
 
 
-def prepare_data_sources():
+def prepare_data_sources(hand_aware: bool = False):
     """캐시가 있으면 디스크 기반(저메모리), 없으면 기존 JSON RAM 방식으로 데이터를 준비한다.
 
     캐시 경로는 샘플이 아니라 영상 단위로 학습/검증을 분리한다. 한 영상의 여러 단어
     구간이 학습과 검증에동시에 등장하는 누수를 막기 위한 목적이다.
     """
-    cache = load_feature_cache()
+    cache = load_feature_cache(hand_aware=hand_aware)
     if cache is not None:
         features = cache["features"]
         labels = cache["labels"]
         video_idx = cache["video_idx"]
 
         unique_videos = np.unique(video_idx)
+        split_videos = np.arange(cache["split_n_videos"], dtype=np.int32)
         rng = np.random.default_rng(RANDOM_SEED or 42)
-        shuffled_videos = rng.permutation(unique_videos)
-        n_val_videos = max(1, int(len(unique_videos) * VAL_SPLIT_RATIO))
+        shuffled_videos = rng.permutation(split_videos)
+        n_val_videos = max(1, int(len(split_videos) * VAL_SPLIT_RATIO))
         val_videos = np.sort(shuffled_videos[:n_val_videos])
 
         is_val = np.isin(video_idx, val_videos)
@@ -317,15 +342,27 @@ def prepare_data_sources():
             print(f"[!] 영상 분리 실패(누수 {len(leaked)}개) -> 캐시를 다시 빌드하세요.")
             return None, None, 0
 
+        if not len(train_ids) or not len(val_ids):
+            print("[!] 원본 영상 분할에서 사용 가능한 학습 또는 검증 샘플이 없습니다.")
+            features.close()
+            return None, None, 0
+
         print(
             f"[*] 디스크 캐시 사용: 샘플 {cache['n_samples']}개 | 영상 {cache['n_videos']}개 "
-            f"(학습 {len(unique_videos) - n_val_videos} / 검증 {n_val_videos}) | 클래스 {cache['num_classes']}개"
+            f"(분할 기준 {cache['split_n_videos']}개, 사용 가능 train/val "
+            f"{len(np.unique(video_idx[~is_val]))}/{len(np.unique(video_idx[is_val]))}) | "
+            f"클래스 {cache['num_classes']}개"
         )
         train_source = CacheBatchIterator(features, labels, train_ids, WORD_CLASSIFIER_BATCH_SIZE, True, RANDOM_SEED or 42)
         val_source = CacheBatchIterator(features, labels, val_ids, WORD_CLASSIFIER_BATCH_SIZE, False, RANDOM_SEED or 42)
         return train_source, val_source, cache["num_classes"]
 
     print("[*] 캐시가 없어 JSON 전체 로드(RAM) 방식으로 진행합니다. (build_feature_cache.py 실행 권장)")
+    if hand_aware:
+        raise FileNotFoundError(
+            "Hand-aware cache is missing. Run `python src/modules/build_feature_cache.py --hand-aware` first."
+        )
+
     features, labels, label2id = load_and_process_merged_data()
     if not features:
         return None, None, 0
@@ -344,7 +381,7 @@ def prepare_data_sources():
     return train_loader, val_loader, len(label2id)
 
 
-def train_word_classifier():
+def train_word_classifier(hand_aware: bool = False):
     # GPU를 다른 프로그램이 대부분 점유한 경우를 대비해 환경 변수로 디바이스를 고를 수 있게 한다.
     requested_device = os.environ.get("MT_DEVICE", "").strip()
     if requested_device.startswith("cuda") and not torch.cuda.is_available():
@@ -353,11 +390,13 @@ def train_word_classifier():
     device = torch.device(requested_device or ("cuda" if torch.cuda.is_available() else "cpu"))
     print(f"[*] 학습 디바이스: {device}")
 
-    train_source, val_source, num_classes = prepare_data_sources()
+    input_dim = HAND_INPUT_DIM if hand_aware else INPUT_DIM
+    model_path = HAND_SIGN_MODEL_PATH if hand_aware else SIGN_MODEL_PATH
+    train_source, val_source, num_classes = prepare_data_sources(hand_aware=hand_aware)
     if num_classes == 0:
         return
 
-    model = SignLanguageClassifier(input_dim=INPUT_DIM, num_classes=num_classes).to(device)
+    model = SignLanguageClassifier(input_dim=input_dim, num_classes=num_classes).to(device)
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE)
 
@@ -408,7 +447,8 @@ def train_word_classifier():
         if improved:
             best_acc = score_acc
             stale_epochs = 0
-            torch.save(model.state_dict(), SIGN_MODEL_PATH)
+            MODELS_DIR.mkdir(parents=True, exist_ok=True)
+            torch.save(model.state_dict(), model_path)
         else:
             stale_epochs += 1
 
@@ -419,29 +459,31 @@ def train_word_classifier():
             print(f"[*] 검증 정확도가 {EARLY_STOPPING_PATIENCE}에폭 동안 개선되지 않아 학습을 조기 중단합니다.")
             break
 
-    print(f"[v] 학습 완료 (최고 정확도: {best_acc:.2f}% / 총 {time.time() - learning_started:.1f}s) -> {SIGN_MODEL_PATH}")
+    print(f"[v] 학습 완료 (최고 정확도: {best_acc:.2f}% / 총 {time.time() - learning_started:.1f}s) -> {model_path}")
 
 
-def evaluate_word_model(report_path: Optional[Path] = None) -> float:
+def evaluate_word_model(report_path: Optional[Path] = None, hand_aware: bool = False) -> float:
     """저장된 글로스 분류기를 검증 세트(학습에 쓰지 않은 영상)로 평가한다.
 
     전체 정확도만 보지 않고 클래스별 정확도를 보고한다. 어느 글로스가 데이터 부족
     때문에 약한지 다음 데이터 수집·보정의 기준으로 쓸 수 있다.
     """
-    if not SIGN_MODEL_PATH.exists():
-        print("[!] 평가할 모델(sign_word_model.pt)이 없습니다.")
+    model_path = HAND_SIGN_MODEL_PATH if hand_aware else SIGN_MODEL_PATH
+    input_dim = HAND_INPUT_DIM if hand_aware else INPUT_DIM
+    if not model_path.exists():
+        print(f"[!] 평가할 모델이 없습니다: {model_path}")
         return -1.0
 
     requested_device = os.environ.get("MT_DEVICE", "").strip()
     device = torch.device(requested_device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
-    _, val_source, num_classes = prepare_data_sources()
+    _, val_source, num_classes = prepare_data_sources(hand_aware=hand_aware)
     if val_source is None:
         print("[!] 검증 세트가 없어 평가할 수 없습니다.")
         return -1.0
 
-    model = SignLanguageClassifier(input_dim=INPUT_DIM, num_classes=num_classes).to(device)
-    model.load_state_dict(torch.load(SIGN_MODEL_PATH, map_location=device))
+    model = SignLanguageClassifier(input_dim=input_dim, num_classes=num_classes).to(device)
+    model.load_state_dict(torch.load(model_path, map_location=device))
     model.eval()
 
     id2name: Dict[int, str] = {}
@@ -483,7 +525,7 @@ def evaluate_word_model(report_path: Optional[Path] = None) -> float:
     print(f"[*] 50% 미만 {sum(1 for acc, _, _ in rows if acc < 50.0)}개 / 90% 이상 {sum(1 for acc, _, _ in rows if acc >= 90.0)}개")
 
     if report_path is None:
-        report_path = SIGN_MODEL_PATH.parent / "eval_report.txt"
+        report_path = model_path.parent / ("eval_report_hands.txt" if hand_aware else "eval_report.txt")
     lines = [f"overall_acc={overall:.2f}", f"val_samples={total_samples}", ""]
     lines += [f"{name}\t{acc:.2f}\t{count}" for acc, count, name in rows]
     report_path.write_text("\n".join(lines), encoding="utf-8")
@@ -491,27 +533,32 @@ def evaluate_word_model(report_path: Optional[Path] = None) -> float:
     return float(overall)
 
 
-def sweep_confidence_threshold(report_path: Optional[Path] = None) -> Dict[float, Tuple[float, float]]:
+def sweep_confidence_threshold(
+    report_path: Optional[Path] = None,
+    hand_aware: bool = False,
+) -> Dict[float, Tuple[float, float]]:
     """실시간 추론의 신뢰도 게이트(CONFIDENCE_THRESHOLD)를 검증 세트에서 스윕한다.
 
     main.py / app.py는 softmax 확률이 이 값 이상인 윈도우만 글로스로 통과시킨다. 게이트를
     올리면 통과 단어가 줄지만 틀린 단어가 더 빨리 줄어든다. 통과율(coverage)과 정확도를
     함께 재서 config 기본값을 실측으로 정할 수 있게 한다.
     """
-    if not SIGN_MODEL_PATH.exists():
-        print("[!] 평가할 모델(sign_word_model.pt)이 없습니다.")
+    model_path = HAND_SIGN_MODEL_PATH if hand_aware else SIGN_MODEL_PATH
+    input_dim = HAND_INPUT_DIM if hand_aware else INPUT_DIM
+    if not model_path.exists():
+        print(f"[!] 평가할 모델이 없습니다: {model_path}")
         return {}
 
     requested_device = os.environ.get("MT_DEVICE", "").strip()
     device = torch.device(requested_device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
-    _, val_source, num_classes = prepare_data_sources()
+    _, val_source, num_classes = prepare_data_sources(hand_aware=hand_aware)
     if val_source is None:
         print("[!] 검증 세트가 없어 스윕할 수 없습니다.")
         return {}
 
-    model = SignLanguageClassifier(input_dim=INPUT_DIM, num_classes=num_classes).to(device)
-    model.load_state_dict(torch.load(SIGN_MODEL_PATH, map_location=device))
+    model = SignLanguageClassifier(input_dim=input_dim, num_classes=num_classes).to(device)
+    model.load_state_dict(torch.load(model_path, map_location=device))
     model.eval()
 
     id2name: Dict[int, str] = {}
@@ -548,7 +595,7 @@ def sweep_confidence_threshold(report_path: Optional[Path] = None) -> Dict[float
         0.68, 0.70, 0.72, 0.75, 0.78, 0.80, 0.82, 0.85, 0.88, 0.90, 0.95,
     ]
     results: Dict[float, Tuple[float, float]] = {}
-    print(f"[*] 신뢰도 스윕 (검증 {total:,}개, 모델 {SIGN_MODEL_PATH.name}, 디바이스 {device})")
+    print(f"[*] 신뢰도 스윕 (검증 {total:,}개, 모델 {model_path.name}, 디바이스 {device})")
     print("    gate   통과율   통과한 단어 정확도   100단어 중 틀린 단어")
     for t in thresholds:
         keep = conf_all >= t
@@ -608,7 +655,7 @@ def sweep_confidence_threshold(report_path: Optional[Path] = None) -> Dict[float
         print(f"    {name:<12} 통과 {ratio:6.2f}%  (검증 {count}개)")
 
     if report_path is None:
-        report_path = SIGN_MODEL_PATH.parent / "confidence_sweep.txt"
+        report_path = model_path.parent / ("confidence_sweep_hands.txt" if hand_aware else "confidence_sweep.txt")
     lines = [f"val_samples={total}", f"current_gate={CONFIDENCE_THRESHOLD}", ""]
     for t in gates:
         cov, acc = results[t]
@@ -620,9 +667,13 @@ def sweep_confidence_threshold(report_path: Optional[Path] = None) -> Dict[float
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "eval":
-        evaluate_word_model()
-    elif len(sys.argv) > 1 and sys.argv[1] == "sweep":
-        sweep_confidence_threshold()
+    parser = argparse.ArgumentParser(description="몸/손 랜드마크 수어 분류기 학습 및 평가")
+    parser.add_argument("mode", choices=("train", "eval", "sweep"), nargs="?", default="train")
+    parser.add_argument("--hand-aware", action="store_true", help="손 특징 캐시와 별도 체크포인트 사용")
+    args = parser.parse_args()
+    if args.mode == "eval":
+        evaluate_word_model(hand_aware=args.hand_aware)
+    elif args.mode == "sweep":
+        sweep_confidence_threshold(hand_aware=args.hand_aware)
     else:
-        train_word_classifier()
+        train_word_classifier(hand_aware=args.hand_aware)

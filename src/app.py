@@ -1,3 +1,4 @@
+import os
 import sys
 import json
 import logging
@@ -27,6 +28,9 @@ from src.config import (
     SLIDING_STEP,
     CONFIDENCE_THRESHOLD,
 )
+from src.modules.hand_config import HAND_INPUT_DIM, HAND_LANDMARKER_MODEL_PATH, HAND_SIGN_MODEL_PATH
+from src.modules.hand_features import normalize_combined_keypoints
+from src.modules.hand_tracker import HandLandmarkTracker
 from src.modules import (
     SignLanguageClassifier,
     normalize_keypoints,
@@ -140,6 +144,11 @@ HTML_TEMPLATE = """
         const SKELETON_EDGES = [
             [5, 6], [5, 7], [7, 9], [6, 8], [8, 10], [5, 11], [6, 12], [11, 12]
         ];
+        const HAND_EDGES = [
+            [0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8],
+            [5, 9], [9, 10], [10, 11], [11, 12], [9, 13], [13, 14], [14, 15],
+            [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17]
+        ];
 
         let ws = null;
         let isWaitingResponse = false;
@@ -149,39 +158,56 @@ HTML_TEMPLATE = """
             errorBanner.innerHTML = msg;
         }
 
-        function drawSkeleton(keypoints) {
+        function drawSkeleton(keypoints, hands) {
             overlayCanvas.width = video.videoWidth || 640;
             overlayCanvas.height = video.videoHeight || 480;
             overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
 
-            if (!keypoints || keypoints.length < 17) return;
-
             const w = overlayCanvas.width;
             const h = overlayCanvas.height;
 
-            // 관절 연결선
-            overlayCtx.strokeStyle = "#38bdf8";
-            overlayCtx.lineWidth = 3;
-            for (const [i, j] of SKELETON_EDGES) {
-                const [x1, y1, c1] = keypoints[i];
-                const [x2, y2, c2] = keypoints[j];
-                if (c1 > 0.45 && c2 > 0.45) {
-                    overlayCtx.beginPath();
-                    overlayCtx.moveTo(x1 * w, y1 * h);
-                    overlayCtx.lineTo(x2 * w, y2 * h);
-                    overlayCtx.stroke();
+            if (keypoints && keypoints.length >= 17) {
+                overlayCtx.strokeStyle = "#38bdf8";
+                overlayCtx.lineWidth = 3;
+                for (const [i, j] of SKELETON_EDGES) {
+                    const [x1, y1, c1] = keypoints[i];
+                    const [x2, y2, c2] = keypoints[j];
+                    if (c1 > 0.45 && c2 > 0.45) {
+                        overlayCtx.beginPath();
+                        overlayCtx.moveTo(x1 * w, y1 * h);
+                        overlayCtx.lineTo(x2 * w, y2 * h);
+                        overlayCtx.stroke();
+                    }
                 }
+
+                keypoints.forEach(([x, y, conf], idx) => {
+                    if (conf > 0.45) {
+                        overlayCtx.fillStyle = (idx === 9 || idx === 10) ? "#f43f5e" : "#4ade80";
+                        overlayCtx.beginPath();
+                        overlayCtx.arc(x * w, y * h, (idx === 9 || idx === 10) ? 7 : 5, 0, Math.PI * 2);
+                        overlayCtx.fill();
+                    }
+                });
             }
 
-            // 관절 점 (양손목 9, 10번은 빨간색 강조)
-            keypoints.forEach(([x, y, conf], idx) => {
-                if (conf > 0.45) {
-                    overlayCtx.fillStyle = (idx === 9 || idx === 10) ? "#f43f5e" : "#4ade80";
+            for (const [side, points] of Object.entries(hands || {})) {
+                if (!points || points.length !== 21) continue;
+                const color = side === "left" ? "#fb923c" : "#c084fc";
+                overlayCtx.strokeStyle = color;
+                overlayCtx.fillStyle = color;
+                overlayCtx.lineWidth = 2;
+                for (const [i, j] of HAND_EDGES) {
                     overlayCtx.beginPath();
-                    overlayCtx.arc(x * w, y * h, (idx === 9 || idx === 10) ? 7 : 5, 0, Math.PI * 2);
+                    overlayCtx.moveTo(points[i][0] * w, points[i][1] * h);
+                    overlayCtx.lineTo(points[j][0] * w, points[j][1] * h);
+                    overlayCtx.stroke();
+                }
+                for (const [x, y] of points) {
+                    overlayCtx.beginPath();
+                    overlayCtx.arc(x * w, y * h, 3, 0, Math.PI * 2);
                     overlayCtx.fill();
                 }
-            });
+            }
         }
 
         async function startCameraAndSocket() {
@@ -205,7 +231,7 @@ HTML_TEMPLATE = """
             }
 
             const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-            ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+            ws = new WebSocket(`${protocol}//${window.location.host}/ws?mirrored=false`);
             ws.binaryType = "arraybuffer";
 
             ws.onopen = () => {
@@ -218,7 +244,7 @@ HTML_TEMPLATE = """
                 isWaitingResponse = false;
                 try {
                     const data = JSON.parse(event.data);
-                    if (data.keypoints) drawSkeleton(data.keypoints);
+                    drawSkeleton(data.keypoints, data.hands);
                     wordsDiv.innerText = data.words || "대기 중...";
                     sentenceDiv.innerText = data.sentence || "수어 동작을 시작하면 문장이 생성됩니다.";
                 } catch (e) {
@@ -265,28 +291,44 @@ async def websocket_endpoint(websocket: WebSocket):
     client_host = websocket.client.host if websocket.client else "unknown"
     logger.info("[APP] CONNECTED: %s", client_host)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    mirror_setting = websocket.query_params.get("mirrored", "true").casefold()
+    if mirror_setting not in ("true", "false"):
+        await websocket.close(code=1008, reason="Invalid mirrored setting")
+        logger.error("[APP] CONNECTION REJECTED: invalid mirrored setting (%s)", client_host)
+        return
+    mirrored_input = mirror_setting == "true"
+    hand_aware = os.environ.get("MT_HAND_AWARE", "").strip() == "1"
+    model_path = HAND_SIGN_MODEL_PATH if hand_aware else SIGN_MODEL_PATH
+    input_dim = HAND_INPUT_DIM if hand_aware else INPUT_DIM
 
-    if not LABEL_MAP_PATH.exists() or not SIGN_MODEL_PATH.exists():
-        logger.error("[APP] CONNECTION REJECTED: model files missing (%s)", client_host)
+    if not LABEL_MAP_PATH.exists() or not model_path.exists():
+        logger.error("[APP] CONNECTION REJECTED: model files missing (%s, %s)", client_host, model_path)
         await websocket.close(code=1008, reason="Model file missing")
+        logger.info("[APP] DISCONNECTED: %s", client_host)
+        return
+    if hand_aware and not HAND_LANDMARKER_MODEL_PATH.exists():
+        logger.error("[APP] CONNECTION REJECTED: hand model file missing (%s)", client_host)
+        await websocket.close(code=1008, reason="Hand landmark model missing")
         logger.info("[APP] DISCONNECTED: %s", client_host)
         return
 
     with open(LABEL_MAP_PATH, "r", encoding="utf-8") as f:
         id2label: Dict[int, str] = {int(k): str(v) for k, v in json.load(f).items()}
 
-    classifier = SignLanguageClassifier(input_dim=INPUT_DIM, num_classes=len(id2label)).to(device)
-    classifier.load_state_dict(torch.load(SIGN_MODEL_PATH, map_location=device))
+    classifier = SignLanguageClassifier(input_dim=input_dim, num_classes=len(id2label)).to(device)
+    classifier.load_state_dict(torch.load(model_path, map_location=device))
     classifier.eval()
 
     yolo_model = YOLO(str(YOLO_MODEL_PATH))
     refiner = AsyncSignRefiner(use_llm=True)
+    hand_tracker = HandLandmarkTracker() if hand_aware else None
 
     frame_buffer: deque = deque(maxlen=SLIDING_WINDOW_SIZE)
+    hand_buffer: deque = deque(maxlen=SLIDING_WINDOW_SIZE)
     detected_words: deque = deque(maxlen=5)
     frame_count = 0
 
-    logger.info("[APP] VIDEO STREAM READY: %s", client_host)
+    logger.info("[APP] VIDEO STREAM READY: %s (hand-aware=%s)", client_host, hand_aware)
 
     try:
         while True:
@@ -302,6 +344,9 @@ async def websocket_endpoint(websocket: WebSocket):
             results: Any = yolo_model(frame, verbose=False)
 
             kpt_vector = np.zeros((51,), dtype=np.float32)
+            hand_landmarks = np.zeros((126,), dtype=np.float32)
+            hands_for_ui = {"left": [], "right": []}
+            has_hand = False
             ui_keypoints: List[List[float]] = []
 
             if results and len(results) > 0 and getattr(results[0], "keypoints", None) is not None:
@@ -315,34 +360,57 @@ async def websocket_endpoint(websocket: WebSocket):
                         for pt in kpts_data
                     ]
 
+            if hand_tracker is not None:
+                hand_result = hand_tracker.detect(
+                    frame,
+                    frame_count * 40,
+                    mirrored_input=mirrored_input,
+                )
+                hand_landmarks = hand_result.landmarks.reshape(-1)
+                hands_for_ui = hand_result.for_overlay()
+                has_hand = hand_result.any_detected
+
             frame_buffer.append(kpt_vector)
+            hand_buffer.append(hand_landmarks)
             frame_count += 1
 
             if len(frame_buffer) == SLIDING_WINDOW_SIZE and frame_count % SLIDING_STEP == 0:
-                norm_kpts = normalize_keypoints(np.array(frame_buffer, dtype=np.float32))
-                feat_102d = extract_features_with_velocity(norm_kpts)
-                input_tensor = torch.tensor(feat_102d, dtype=torch.float32).unsqueeze(0).to(device)
+                if not hand_aware or has_hand:
+                    body_window = np.array(frame_buffer, dtype=np.float32)
+                    if hand_aware:
+                        norm_kpts = normalize_combined_keypoints(
+                            body_window,
+                            np.array(hand_buffer, dtype=np.float32),
+                            w,
+                            h,
+                        )
+                    else:
+                        norm_kpts = normalize_keypoints(body_window)
+                    features = extract_features_with_velocity(norm_kpts)
+                    input_tensor = torch.tensor(features, dtype=torch.float32).unsqueeze(0).to(device)
 
-                with torch.no_grad():
-                    probs = torch.softmax(classifier(input_tensor), dim=1)
-                    max_prob, pred_idx = torch.max(probs, 1)
-                    if float(max_prob.item()) >= CONFIDENCE_THRESHOLD:
-                        word = id2label[int(pred_idx.item())]
-                        if not detected_words or detected_words[-1] != word:
-                            detected_words.append(word)
-                            refiner.push_word(word)
+                    with torch.no_grad():
+                        probs = torch.softmax(classifier(input_tensor), dim=1)
+                        max_prob, pred_idx = torch.max(probs, 1)
+                        if float(max_prob.item()) >= CONFIDENCE_THRESHOLD:
+                            word = id2label[int(pred_idx.item())]
+                            if not detected_words or detected_words[-1] != word:
+                                detected_words.append(word)
+                                refiner.push_word(word)
 
             # 관절 좌표 및 번역 텍스트 회신
             await websocket.send_json({
                 "keypoints": ui_keypoints,
+                "hands": hands_for_ui,
                 "words": " ".join(detected_words),
                 "sentence": refiner.get_sentence(),
             })
-
     except WebSocketDisconnect:
         logger.info("[APP] DISCONNECTED: %s", client_host)
     except Exception:
         logger.exception("[APP] ERROR while processing connection: %s", client_host)
         raise
     finally:
+        if hand_tracker is not None:
+            hand_tracker.close()
         refiner.stop()

@@ -35,7 +35,7 @@ def normalize_keypoints(kpts: np.ndarray) -> np.ndarray:
 
 
 def extract_features_with_velocity(kpts: np.ndarray) -> np.ndarray:
-    """키포인트(51) + 속도 벡터(51) = 102차원 특징 생성."""
+    """프레임별 키포인트와 프레임 간 변화량을 결합한다."""
     velocity = np.zeros_like(kpts)
     if len(kpts) > 1:
         velocity[1:] = kpts[1:] - kpts[:-1]

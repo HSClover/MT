@@ -8,6 +8,7 @@ ultralytics==8.4.226   # 8.4.154 -> 8.4.226 (yolo26-pose 설정 포함, yolov8x-
 opencv-python==5.0.0.93
 pillow==12.3.0
 numpy==2.5.3
+mediapipe==1.2.3
 
 # 2단계 글로스 분류기 + 3단계 KoBART 문장 교정
 torch==2.14.0+cu132

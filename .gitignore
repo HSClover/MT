@@ -10,3 +10,4 @@ __pycache__/
 /models/eval_report.txt
 /models/*.before_cache.json
 /models/kobart_sign_refiner/*.task
+/models/hand_landmarker.task
