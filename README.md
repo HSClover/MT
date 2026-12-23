@@ -46,9 +46,12 @@ PC와 휴대폰을 같은 네트워크에 연결하고, PC에서 서버를 실�
 Invoke-WebRequest `
   -Uri "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task" `
   -OutFile "models\hand_landmarker.task"
+Invoke-WebRequest `
+  -Uri "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task" `
+  -OutFile "models\face_landmarker.task"
 ```
 
-MediaPipe 의존성은 `requirements.txt`에 고정되어 있습니다. 가상 환경에 적용한 뒤 새 손 랜드마크 데이터를 추출하고 손 인식 모델을 학습해야 합니다.
+위 두 모델 파일이 있으면 PC 웹캠 실행 시 손가락 관절과 얼굴 랜드마크·표정 추적을 화면에 표시합니다. MediaPipe 의존성은 `requirements.txt`에 고정되어 있습니다. 손 관절을 수어 단어 분류에 사용하는 학습 모델은 아래 단계로 별도 생성해야 하며, 표정 점수는 현재 화면 표시용입니다.
 
 ## 손 인식 모델 생성 및 실행
 
