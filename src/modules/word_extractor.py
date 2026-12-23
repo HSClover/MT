@@ -32,6 +32,12 @@ from src.config import (
     RANDOM_SEED,
 )
 from src.modules.hand_config import HAND_FEATURE_CACHE_DIR, HAND_INPUT_DIM, HAND_SIGN_MODEL_PATH
+from src.modules.aihub_config import AIHUB_FEATURE_CACHE_DIR, AIHUB_INPUT_DIM, AIHUB_SIGN_MODEL_PATH
+from src.modules.rtmpose_config import (
+    RTMPOSE_FEATURE_CACHE_DIR,
+    RTMPOSE_INPUT_DIM,
+    RTMPOSE_SIGN_MODEL_PATH,
+)
 
 MERGED_JSON_PATH = PROCESSED_DATA_DIR / "merged_nikl_data.json"
 HIDDEN_DIM = 128
@@ -146,6 +152,16 @@ HAND_CACHE_LABELS_BIN = HAND_FEATURE_CACHE_DIR / "labels.bin"
 HAND_CACHE_VIDEO_IDX_BIN = HAND_FEATURE_CACHE_DIR / "video_idx.bin"
 HAND_CACHE_VIDEOS_TXT = HAND_FEATURE_CACHE_DIR / "videos.txt"
 HAND_CACHE_INFO_JSON = HAND_FEATURE_CACHE_DIR / "info.json"
+AIHUB_CACHE_FEATURES_BIN = AIHUB_FEATURE_CACHE_DIR / "features.bin"
+AIHUB_CACHE_LABELS_BIN = AIHUB_FEATURE_CACHE_DIR / "labels.bin"
+AIHUB_CACHE_VIDEO_IDX_BIN = AIHUB_FEATURE_CACHE_DIR / "video_idx.bin"
+AIHUB_CACHE_VIDEOS_TXT = AIHUB_FEATURE_CACHE_DIR / "videos.txt"
+AIHUB_CACHE_INFO_JSON = AIHUB_FEATURE_CACHE_DIR / "info.json"
+RTMPOSE_CACHE_FEATURES_BIN = RTMPOSE_FEATURE_CACHE_DIR / "features.bin"
+RTMPOSE_CACHE_LABELS_BIN = RTMPOSE_FEATURE_CACHE_DIR / "labels.bin"
+RTMPOSE_CACHE_VIDEO_IDX_BIN = RTMPOSE_FEATURE_CACHE_DIR / "video_idx.bin"
+RTMPOSE_CACHE_VIDEOS_TXT = RTMPOSE_FEATURE_CACHE_DIR / "videos.txt"
+RTMPOSE_CACHE_INFO_JSON = RTMPOSE_FEATURE_CACHE_DIR / "info.json"
 
 VAL_SPLIT_RATIO = 0.2
 READ_CHUNK = 4096
@@ -183,9 +199,31 @@ class CachedFeatureReader:
         self._handle.close()
 
 
-def load_feature_cache(hand_aware: bool = False) -> Optional[Dict[str, object]]:
-    """build_feature_cache.py가 만든 디스크 캐시를 연다. 없거나 불일치하면 None."""
-    if hand_aware:
+def load_feature_cache(
+    hand_aware: bool = False,
+    aihub: bool = False,
+    rtmpose: bool = False,
+) -> Optional[Dict[str, object]]:
+    """build_feature_cache.py / aihub_converter.py / rtmpose_extractor.py가 만든 디스크 캐시를 연다."""
+    if rtmpose:
+        cache_paths = (
+            RTMPOSE_CACHE_FEATURES_BIN,
+            RTMPOSE_CACHE_LABELS_BIN,
+            RTMPOSE_CACHE_VIDEO_IDX_BIN,
+            RTMPOSE_CACHE_VIDEOS_TXT,
+            RTMPOSE_CACHE_INFO_JSON,
+        )
+        input_dim = RTMPOSE_INPUT_DIM
+    elif aihub:
+        cache_paths = (
+            AIHUB_CACHE_FEATURES_BIN,
+            AIHUB_CACHE_LABELS_BIN,
+            AIHUB_CACHE_VIDEO_IDX_BIN,
+            AIHUB_CACHE_VIDEOS_TXT,
+            AIHUB_CACHE_INFO_JSON,
+        )
+        input_dim = AIHUB_INPUT_DIM
+    elif hand_aware:
         cache_paths = (
             HAND_CACHE_FEATURES_BIN,
             HAND_CACHE_LABELS_BIN,
@@ -210,7 +248,9 @@ def load_feature_cache(hand_aware: bool = False) -> Optional[Dict[str, object]]:
     if (
         n_samples <= 0
         or tuple(info.get("feature_shape", ())) != (FIXED_SEQ_LEN, input_dim)
-        or bool(info.get("hand_aware", False)) != hand_aware
+        or bool(info.get("hand_aware", False)) != (hand_aware and not aihub and not rtmpose)
+        or bool(info.get("aihub", False)) != (aihub and not rtmpose)
+        or bool(info.get("rtmpose", False)) != rtmpose
     ):
         print(f"[!] 캐시 형식이 현재 config와 불일치: {info}")
         return None
@@ -314,13 +354,13 @@ class CacheBatchIterator:
             )
 
 
-def prepare_data_sources(hand_aware: bool = False):
+def prepare_data_sources(hand_aware: bool = False, aihub: bool = False, rtmpose: bool = False):
     """캐시가 있으면 디스크 기반(저메모리), 없으면 기존 JSON RAM 방식으로 데이터를 준비한다.
 
     캐시 경로는 샘플이 아니라 영상 단위로 학습/검증을 분리한다. 한 영상의 여러 단어
     구간이 학습과 검증에동시에 등장하는 누수를 막기 위한 목적이다.
     """
-    cache = load_feature_cache(hand_aware=hand_aware)
+    cache = load_feature_cache(hand_aware=hand_aware, aihub=aihub, rtmpose=rtmpose)
     if cache is not None:
         features = cache["features"]
         labels = cache["labels"]
@@ -358,6 +398,14 @@ def prepare_data_sources(hand_aware: bool = False):
         return train_source, val_source, cache["num_classes"]
 
     print("[*] 캐시가 없어 JSON 전체 로드(RAM) 방식으로 진행합니다. (build_feature_cache.py 실행 권장)")
+    if rtmpose:
+        raise FileNotFoundError(
+            "RTMPose 133-point cache is missing. Run `python src/modules/rtmpose_extractor.py all` first."
+        )
+    if aihub:
+        raise FileNotFoundError(
+            "AIHub 137-point cache is missing. Run `python src/modules/aihub_converter.py` first."
+        )
     if hand_aware:
         raise FileNotFoundError(
             "Hand-aware cache is missing. Run `python src/modules/build_feature_cache.py --hand-aware` first."
@@ -381,7 +429,7 @@ def prepare_data_sources(hand_aware: bool = False):
     return train_loader, val_loader, len(label2id)
 
 
-def train_word_classifier(hand_aware: bool = False):
+def train_word_classifier(hand_aware: bool = False, aihub: bool = False, rtmpose: bool = False):
     # GPU를 다른 프로그램이 대부분 점유한 경우를 대비해 환경 변수로 디바이스를 고를 수 있게 한다.
     requested_device = os.environ.get("MT_DEVICE", "").strip()
     if requested_device.startswith("cuda") and not torch.cuda.is_available():
@@ -390,9 +438,17 @@ def train_word_classifier(hand_aware: bool = False):
     device = torch.device(requested_device or ("cuda" if torch.cuda.is_available() else "cpu"))
     print(f"[*] 학습 디바이스: {device}")
 
-    input_dim = HAND_INPUT_DIM if hand_aware else INPUT_DIM
-    model_path = HAND_SIGN_MODEL_PATH if hand_aware else SIGN_MODEL_PATH
-    train_source, val_source, num_classes = prepare_data_sources(hand_aware=hand_aware)
+    if rtmpose:
+        input_dim, model_path = RTMPOSE_INPUT_DIM, RTMPOSE_SIGN_MODEL_PATH
+    elif aihub:
+        input_dim, model_path = AIHUB_INPUT_DIM, AIHUB_SIGN_MODEL_PATH
+    elif hand_aware:
+        input_dim, model_path = HAND_INPUT_DIM, HAND_SIGN_MODEL_PATH
+    else:
+        input_dim, model_path = INPUT_DIM, SIGN_MODEL_PATH
+    train_source, val_source, num_classes = prepare_data_sources(
+        hand_aware=hand_aware, aihub=aihub, rtmpose=rtmpose
+    )
     if num_classes == 0:
         return
 
@@ -462,14 +518,25 @@ def train_word_classifier(hand_aware: bool = False):
     print(f"[v] 학습 완료 (최고 정확도: {best_acc:.2f}% / 총 {time.time() - learning_started:.1f}s) -> {model_path}")
 
 
-def evaluate_word_model(report_path: Optional[Path] = None, hand_aware: bool = False) -> float:
+def evaluate_word_model(
+    report_path: Optional[Path] = None,
+    hand_aware: bool = False,
+    aihub: bool = False,
+    rtmpose: bool = False,
+) -> float:
     """저장된 글로스 분류기를 검증 세트(학습에 쓰지 않은 영상)로 평가한다.
 
     전체 정확도만 보지 않고 클래스별 정확도를 보고한다. 어느 글로스가 데이터 부족
     때문에 약한지 다음 데이터 수집·보정의 기준으로 쓸 수 있다.
     """
-    model_path = HAND_SIGN_MODEL_PATH if hand_aware else SIGN_MODEL_PATH
-    input_dim = HAND_INPUT_DIM if hand_aware else INPUT_DIM
+    if rtmpose:
+        model_path, input_dim = RTMPOSE_SIGN_MODEL_PATH, RTMPOSE_INPUT_DIM
+    elif aihub:
+        model_path, input_dim = AIHUB_SIGN_MODEL_PATH, AIHUB_INPUT_DIM
+    elif hand_aware:
+        model_path, input_dim = HAND_SIGN_MODEL_PATH, HAND_INPUT_DIM
+    else:
+        model_path, input_dim = SIGN_MODEL_PATH, INPUT_DIM
     if not model_path.exists():
         print(f"[!] 평가할 모델이 없습니다: {model_path}")
         return -1.0
@@ -477,7 +544,9 @@ def evaluate_word_model(report_path: Optional[Path] = None, hand_aware: bool = F
     requested_device = os.environ.get("MT_DEVICE", "").strip()
     device = torch.device(requested_device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
-    _, val_source, num_classes = prepare_data_sources(hand_aware=hand_aware)
+    _, val_source, num_classes = prepare_data_sources(
+        hand_aware=hand_aware, aihub=aihub, rtmpose=rtmpose
+    )
     if val_source is None:
         print("[!] 검증 세트가 없어 평가할 수 없습니다.")
         return -1.0
@@ -536,6 +605,8 @@ def evaluate_word_model(report_path: Optional[Path] = None, hand_aware: bool = F
 def sweep_confidence_threshold(
     report_path: Optional[Path] = None,
     hand_aware: bool = False,
+    aihub: bool = False,
+    rtmpose: bool = False,
 ) -> Dict[float, Tuple[float, float]]:
     """실시간 추론의 신뢰도 게이트(CONFIDENCE_THRESHOLD)를 검증 세트에서 스윕한다.
 
@@ -543,8 +614,14 @@ def sweep_confidence_threshold(
     올리면 통과 단어가 줄지만 틀린 단어가 더 빨리 줄어든다. 통과율(coverage)과 정확도를
     함께 재서 config 기본값을 실측으로 정할 수 있게 한다.
     """
-    model_path = HAND_SIGN_MODEL_PATH if hand_aware else SIGN_MODEL_PATH
-    input_dim = HAND_INPUT_DIM if hand_aware else INPUT_DIM
+    if rtmpose:
+        model_path, input_dim = RTMPOSE_SIGN_MODEL_PATH, RTMPOSE_INPUT_DIM
+    elif aihub:
+        model_path, input_dim = AIHUB_SIGN_MODEL_PATH, AIHUB_INPUT_DIM
+    elif hand_aware:
+        model_path, input_dim = HAND_SIGN_MODEL_PATH, HAND_INPUT_DIM
+    else:
+        model_path, input_dim = SIGN_MODEL_PATH, INPUT_DIM
     if not model_path.exists():
         print(f"[!] 평가할 모델이 없습니다: {model_path}")
         return {}
@@ -552,7 +629,9 @@ def sweep_confidence_threshold(
     requested_device = os.environ.get("MT_DEVICE", "").strip()
     device = torch.device(requested_device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
-    _, val_source, num_classes = prepare_data_sources(hand_aware=hand_aware)
+    _, val_source, num_classes = prepare_data_sources(
+        hand_aware=hand_aware, aihub=aihub, rtmpose=rtmpose
+    )
     if val_source is None:
         print("[!] 검증 세트가 없어 스윕할 수 없습니다.")
         return {}
@@ -655,7 +734,12 @@ def sweep_confidence_threshold(
         print(f"    {name:<12} 통과 {ratio:6.2f}%  (검증 {count}개)")
 
     if report_path is None:
-        report_path = model_path.parent / ("confidence_sweep_hands.txt" if hand_aware else "confidence_sweep.txt")
+        report_name = (
+            "confidence_sweep_rtmpose.txt"
+            if rtmpose
+            else ("confidence_sweep_aihub.txt" if aihub else ("confidence_sweep_hands.txt" if hand_aware else "confidence_sweep.txt"))
+        )
+        report_path = model_path.parent / report_name
     lines = [f"val_samples={total}", f"current_gate={CONFIDENCE_THRESHOLD}", ""]
     for t in gates:
         cov, acc = results[t]
@@ -667,13 +751,15 @@ def sweep_confidence_threshold(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="몸/손 랜드마크 수어 분류기 학습 및 평가")
+    parser = argparse.ArgumentParser(description="몸/손/AIHub 137점/RTMPose 133점 랜드마크 수어 분류기 학습 및 평가")
     parser.add_argument("mode", choices=("train", "eval", "sweep"), nargs="?", default="train")
     parser.add_argument("--hand-aware", action="store_true", help="손 특징 캐시와 별도 체크포인트 사용")
+    parser.add_argument("--aihub", action="store_true", help="AIHub OpenPose 137점(822차원) 캐시와 별도 체크포인트 사용")
+    parser.add_argument("--rtmpose", action="store_true", help="RTMPose-WholeBody 133점(798차원) 캐시와 별도 체크포인트 사용")
     args = parser.parse_args()
     if args.mode == "eval":
-        evaluate_word_model(hand_aware=args.hand_aware)
+        evaluate_word_model(hand_aware=args.hand_aware, aihub=args.aihub, rtmpose=args.rtmpose)
     elif args.mode == "sweep":
-        sweep_confidence_threshold(hand_aware=args.hand_aware)
+        sweep_confidence_threshold(hand_aware=args.hand_aware, aihub=args.aihub, rtmpose=args.rtmpose)
     else:
-        train_word_classifier(hand_aware=args.hand_aware)
+        train_word_classifier(hand_aware=args.hand_aware, aihub=args.aihub, rtmpose=args.rtmpose)
