@@ -15,6 +15,7 @@ rtmpose_extractor.py cache + word_extractor.py train --rtmpose 로 전체를 섞
 import argparse
 import json
 import shutil
+import subprocess
 import sys
 import time
 import zipfile
@@ -57,16 +58,44 @@ def save_progress(progress: Dict[str, dict]) -> None:
     tmp.replace(PROGRESS_JSON)
 
 
+def _find_fast_extractor() -> Optional[str]:
+    """외부 셸에서 사용 가능한 네이티브 압축 해제 CLI(NanaZipC / 7z)를 찾는다."""
+    for exe in ("NanaZipC", "NanaZipC.exe", "7z", "7z.exe"):
+        found = shutil.which(exe)
+        if found:
+            return found
+    return None
+
+
 def extract_zip_safe(zip_path: Path, dest_dir: Path) -> int:
-    """zip 파일을 dest_dir에 풀고 추출된 MP4 개수를 반환한다."""
+    """zip 파일을 dest_dir에 풀고 추출된 MP4 개수를 반환한다.
+
+    NanaZipC / 7z가 있으면 고속 네이티브로 해제하고, 실행 불가 시 Python zipfile로 폴백한다.
+    """
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        members = zf.namelist()
-        for name in tqdm(members, desc=f"압축 해제 {zip_path.name}", leave=False):
-            zf.extract(name, dest_dir)
+    extractor = _find_fast_extractor()
+    used_native = False
+    if extractor:
+        try:
+            print(f"[*] 고속 압축 해제 ({Path(extractor).name}): {zip_path.name}")
+            cmd = [extractor, "x", str(zip_path), f"-o{dest_dir}", "-y", "-bsp1"]
+            result = subprocess.run(cmd)
+            if result.returncode != 0:
+                raise RuntimeError(f"{Path(extractor).name} 종료 코드 {result.returncode}")
+            used_native = True
+        except OSError as exc:
+            print(f"[!] {Path(extractor).name} 실행 불가({exc}) -> Python zipfile로 대체합니다.")
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+
+    if not used_native:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            members = zf.namelist()
+            for name in tqdm(members, desc=f"압축 해제 {zip_path.name}", leave=False):
+                zf.extract(name, dest_dir)
 
     mp4s = [
         p for p in dest_dir.rglob("*.mp4")
