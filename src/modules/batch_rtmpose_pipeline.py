@@ -1,0 +1,249 @@
+"""원천 MP4 .zip 파일 순차 처리 파이프라인 (RTMPose-WholeBody 133점).
+
+디스크 여유 공간을 아끼기 위해 .zip 파일을 1개씩 순차 처리한다:
+  1) .zip 1개를 임시 폴더(_tmp_extract/<stem>)에 압축 해제
+  2) RTMPose-WholeBody 133점 .npy 추출 (이미 있는 .npy는 자동 건너뜀)
+  3) 추출 결과 검증 (failed == 0 && mp4_count > 0)
+  4) 임시 압축 해제 폴더 삭제
+  5) --delete-zip 옵션이고 검증 통과 시에만 원본 .zip 삭제
+  6) 진행 상태를 data/processed/batch_rtmpose_progress.json에 기록 (중단 후 재개 가능)
+
+추출과 학습을 분리하므로, zip 순서와 무관하게 최종적으로 모든 .npy가 모인 뒤
+rtmpose_extractor.py cache + word_extractor.py train --rtmpose 로 전체를 섞어 학습한다.
+"""
+
+import argparse
+import json
+import shutil
+import sys
+import time
+import zipfile
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import numpy as np
+from tqdm import tqdm
+
+CURRENT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = CURRENT_DIR.parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.config import PROCESSED_DATA_DIR, RAW_DATA_DIR
+from src.modules.rtmpose_config import RTMPOSE_KEYPOINTS_DIR
+from src.modules.rtmpose_extractor import (
+    RTMPoseWholebodyTracker,
+    build_cache,
+)
+
+TMP_EXTRACT_ROOT = RAW_DATA_DIR / "_tmp_extract"
+PROGRESS_JSON = PROCESSED_DATA_DIR / "batch_rtmpose_progress.json"
+DEFAULT_MORPHEME_DIR = PROCESSED_DATA_DIR / "morpheme"
+
+
+def load_progress() -> Dict[str, dict]:
+    if not PROGRESS_JSON.exists():
+        return {}
+    try:
+        return json.loads(PROGRESS_JSON.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_progress(progress: Dict[str, dict]) -> None:
+    PROGRESS_JSON.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PROGRESS_JSON.with_suffix(".tmp")
+    tmp.write_text(json.dumps(progress, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(PROGRESS_JSON)
+
+
+def extract_zip_safe(zip_path: Path, dest_dir: Path) -> int:
+    """zip 파일을 dest_dir에 풀고 추출된 MP4 개수를 반환한다."""
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        members = zf.namelist()
+        for name in tqdm(members, desc=f"압축 해제 {zip_path.name}", leave=False):
+            zf.extract(name, dest_dir)
+
+    mp4s = [
+        p for p in dest_dir.rglob("*.mp4")
+        if not p.name.endswith(("_L.mp4", "_R.mp4"))
+    ]
+    return len(mp4s)
+
+
+def run_batch(
+    raw_dir: Path = RAW_DATA_DIR,
+    save_dir: Path = RTMPOSE_KEYPOINTS_DIR,
+    rtm_mode: str = "balanced",
+    device: str = "cuda",
+    delete_zip: bool = False,
+    only: str = "",
+    exclude: str = "",
+    max_zips: int = 0,
+    smallest_first: bool = True,
+    limit_per_zip: int = 0,
+) -> None:
+    zips: List[Path] = [
+        p for p in raw_dir.glob("*video*.zip")
+        if p.is_file()
+        and (not only or only in p.name)
+        and (not exclude or exclude not in p.name)
+    ]
+    if smallest_first:
+        zips.sort(key=lambda p: p.stat().st_size)
+    else:
+        zips.sort(key=lambda p: p.name)
+
+    progress = load_progress()
+    pending = [z for z in zips if not progress.get(z.name, {}).get("completed", False)]
+    if max_zips > 0:
+        pending = pending[:max_zips]
+
+    print(
+        f"[*] 대상 원천 zip: {len(zips)}개 | 완료: {len(zips) - len(pending)}개 | "
+        f"처리 예정: {len(pending)}개 (delete_zip={delete_zip}, mode={rtm_mode}, device={device})"
+    )
+    if not pending:
+        print("[v] 처리할 원천 zip이 없습니다.")
+        return
+
+    save_dir.mkdir(parents=True, exist_ok=True)
+    tracker = RTMPoseWholebodyTracker(mode=rtm_mode, device=device)
+
+    for idx, zip_path in enumerate(pending, start=1):
+        started = time.time()
+        size_gb = zip_path.stat().st_size / (1024 ** 3)
+        print(f"\n=== [{idx}/{len(pending)}] {zip_path.name} ({size_gb:.2f} GB) ===")
+
+        extract_dir = TMP_EXTRACT_ROOT / zip_path.stem
+        try:
+            mp4_count = extract_zip_safe(zip_path, extract_dir)
+            print(f"[*] 압축 해제 완료: 메인 MP4 {mp4_count:,}개")
+            if mp4_count == 0:
+                raise RuntimeError("추출된 메인 MP4 파일이 0개입니다.")
+
+            mp4s = sorted(
+                p for p in extract_dir.rglob("*.mp4")
+                if not p.name.endswith(("_L.mp4", "_R.mp4"))
+            )
+            if limit_per_zip > 0:
+                mp4s = mp4s[:limit_per_zip]
+
+            done = 0
+            skipped = 0
+            failed = 0
+            failed_names: List[str] = []
+
+            for mp4 in tqdm(mp4s, desc=f"RTMPose {zip_path.stem}"):
+                out_path = save_dir / f"{mp4.stem}.npy"
+                if out_path.exists():
+                    skipped += 1
+                    continue
+                tmp_path = save_dir / f"{mp4.stem}.tmp.npy"
+                try:
+                    seq = tracker.extract_video(mp4)
+                    if len(seq) == 0:
+                        failed += 1
+                        failed_names.append(mp4.name)
+                        continue
+                    np.save(tmp_path, seq, allow_pickle=False)
+                    tmp_path.replace(out_path)
+                    done += 1
+                except Exception as exc:
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                    tqdm.write(f"[!] 추출 실패 ({mp4.name}): {exc}")
+                    failed += 1
+                    failed_names.append(mp4.name)
+
+            elapsed = round(time.time() - started, 1)
+            verified_ok = (failed == 0) and (limit_per_zip == 0) and ((done + skipped) == mp4_count)
+
+            # 임시 압축 해제 폴더 정리
+            if extract_dir.exists():
+                shutil.rmtree(extract_dir)
+
+            deleted_zip = False
+            if delete_zip and verified_ok:
+                zip_path.unlink()
+                deleted_zip = True
+                print(f"[*] 검증 통과 -> 원본 zip 삭제 완료: {zip_path.name}")
+            elif delete_zip and not verified_ok:
+                print(
+                    f"[!] 검증 미통과 (done={done}, skipped={skipped}, failed={failed}, "
+                    f"mp4={mp4_count}, limit={limit_per_zip}) -> 원본 zip 보존: {zip_path.name}"
+                )
+
+            progress[zip_path.name] = {
+                "completed": verified_ok,
+                "mp4_count": mp4_count,
+                "done": done,
+                "skipped": skipped,
+                "failed": failed,
+                "failed_samples": failed_names[:20],
+                "deleted_zip": deleted_zip,
+                "elapsed_sec": elapsed,
+            }
+            save_progress(progress)
+            print(
+                f"[v] 완료 ({elapsed}s) | 신규 {done:,} | 기존 {skipped:,} | "
+                f"실패 {failed:,} | zip삭제={deleted_zip}"
+            )
+
+        except Exception as exc:
+            print(f"[!] zip 처리 오류 ({zip_path.name}): {exc}")
+            if extract_dir.exists():
+                shutil.rmtree(extract_dir, ignore_errors=True)
+            progress[zip_path.name] = {
+                "completed": False,
+                "error": str(exc),
+                "deleted_zip": False,
+                "elapsed_sec": round(time.time() - started, 1),
+            }
+            save_progress(progress)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="원천 MP4 zip 순차 압축 해제 + RTMPose 133점 추출")
+    parser.add_argument("--raw-dir", type=Path, default=RAW_DATA_DIR)
+    parser.add_argument("--save-dir", type=Path, default=RTMPOSE_KEYPOINTS_DIR)
+    parser.add_argument("--morpheme-dir", type=Path, default=DEFAULT_MORPHEME_DIR)
+    parser.add_argument("--rtm-mode", choices=("performance", "balanced", "lightweight"), default="balanced")
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--delete-zip", action="store_true", help="검증 통과 시 원본 zip 삭제")
+    parser.add_argument("--only", default="", help="특정 문자열을 포함한 zip만 처리")
+    parser.add_argument("--exclude", default="", help="특정 문자열을 포함한 zip은 제외")
+    parser.add_argument("--max-zips", type=int, default=0, help="최대 처리 zip 수(0=전체)")
+    parser.add_argument("--limit-per-zip", type=int, default=0, help="zip당 테스트 영상 수 상한(0=전체)")
+    parser.add_argument("--build-cache", action="store_true", help="추출 완료 후 feat_cache_rtmpose 빌드")
+    parser.add_argument("--classes", type=int, default=100)
+    parser.add_argument("--min-samples", type=int, default=2)
+    args = parser.parse_args()
+
+    run_batch(
+        raw_dir=args.raw_dir,
+        save_dir=args.save_dir,
+        rtm_mode=args.rtm_mode,
+        device=args.device,
+        delete_zip=args.delete_zip,
+        only=args.only,
+        exclude=args.exclude,
+        max_zips=args.max_zips,
+        limit_per_zip=args.limit_per_zip,
+    )
+
+    if args.build_cache:
+        build_cache(
+            npy_dir=args.save_dir,
+            morpheme_root=args.morpheme_dir,
+            num_classes=args.classes,
+            min_samples_per_class=args.min_samples,
+        )
+
+
+if __name__ == "__main__":
+    main()
