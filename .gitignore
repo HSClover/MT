@@ -12,3 +12,4 @@ __pycache__/
 /models/kobart_sign_refiner/*.task
 /models/hand_landmarker.task
 /models/face_landmarker.task
+**/.idea/caches/
