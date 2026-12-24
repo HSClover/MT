@@ -11,3 +11,8 @@
   - `Del : <삭제 내용 요약>`
 - **`main` Branch Protection**: Never merge into `main`, push directly to `main`, or open/merge a PR to `main` proactively. Only do so after the user explicitly verifies the build/runtime and asks to merge or create a PR.
 - **Exclude Local IDE Caches**: Do not commit local IDE cache files such as `android_app/.idea/caches/deviceStreaming.xml`.
+
+## Code Execution & Long-Running Jobs
+
+- **Short Checks & Tests (Run Directly)**: Execute quick verification commands, unit tests, syntax checks, smoke tests, and progress/status checks directly within Antigravity to validate changes and move work forward.
+- **Long-Running Jobs (Provide Shell Command Only)**: Do **not** run long-running workloads (such as full dataset extraction, large archive batch processing, or full model training) inside Antigravity's internal shell or background tasks. Instead, provide the ready-to-run command (using the project's `venv` when applicable) so the user can execute it in a separate external terminal without consuming agent tokens.
