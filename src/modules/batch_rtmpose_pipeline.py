@@ -184,68 +184,74 @@ def run_batch(
 
     save_dir.mkdir(parents=True, exist_ok=True)
     tracker = RTMPoseWholebodyTracker(mode=rtm_mode, device=device) if workers == 1 else None
+    pool: Optional[ProcessPoolExecutor] = (
+        ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_worker,
+            initargs=(rtm_mode, device, det_interval),
+        )
+        if workers > 1
+        else None
+    )
 
-    for idx, zip_path in enumerate(pending, start=1):
-        started = time.time()
-        size_gb = zip_path.stat().st_size / (1024 ** 3)
-        print(f"\n=== [{idx}/{len(pending)}] {zip_path.name} ({size_gb:.2f} GB) ===")
+    try:
+        for idx, zip_path in enumerate(pending, start=1):
+            started = time.time()
+            size_gb = zip_path.stat().st_size / (1024 ** 3)
+            print(f"\n=== [{idx}/{len(pending)}] {zip_path.name} ({size_gb:.2f} GB) ===")
 
-        extract_dir = TMP_EXTRACT_ROOT / zip_path.stem
-        try:
-            mp4_count = extract_zip_safe(zip_path, extract_dir)
-            print(f"[*] 압축 해제 완료: 메인 MP4 {mp4_count:,}개")
-            if mp4_count == 0:
-                raise RuntimeError("추출된 메인 MP4 파일이 0개입니다.")
+            extract_dir = TMP_EXTRACT_ROOT / zip_path.stem
+            try:
+                mp4_count = extract_zip_safe(zip_path, extract_dir)
+                print(f"[*] 압축 해제 완료: 메인 MP4 {mp4_count:,}개")
+                if mp4_count == 0:
+                    raise RuntimeError("추출된 메인 MP4 파일이 0개입니다.")
 
-            mp4s = sorted(
-                p for p in extract_dir.rglob("*.mp4")
-                if not p.name.endswith(("_L.mp4", "_R.mp4"))
-            )
-            if limit_per_zip > 0:
-                mp4s = mp4s[:limit_per_zip]
+                mp4s = sorted(
+                    p for p in extract_dir.rglob("*.mp4")
+                    if not p.name.endswith(("_L.mp4", "_R.mp4"))
+                )
+                if limit_per_zip > 0:
+                    mp4s = mp4s[:limit_per_zip]
 
-            done = 0
-            skipped = 0
-            failed = 0
-            failed_names: List[str] = []
+                done = 0
+                skipped = 0
+                failed = 0
+                failed_names: List[str] = []
 
-            if workers == 1:
-                assert tracker is not None
-                for mp4 in tqdm(mp4s, desc=f"RTMPose {zip_path.stem}"):
-                    out_path = save_dir / f"{mp4.stem}.npy"
-                    if out_path.exists():
-                        skipped += 1
-                        continue
-                    tmp_path = save_dir / f"{mp4.stem}.tmp.npy"
-                    try:
-                        seq = tracker.extract_video(mp4, det_interval=det_interval)
-                        if len(seq) == 0:
+                if workers == 1:
+                    assert tracker is not None
+                    for mp4 in tqdm(mp4s, desc=f"RTMPose {zip_path.stem}"):
+                        out_path = save_dir / f"{mp4.stem}.npy"
+                        if out_path.exists():
+                            skipped += 1
+                            continue
+                        tmp_path = save_dir / f"{mp4.stem}.tmp.npy"
+                        try:
+                            seq = tracker.extract_video(mp4, det_interval=det_interval)
+                            if len(seq) == 0:
+                                failed += 1
+                                failed_names.append(mp4.name)
+                                continue
+                            np.save(tmp_path, seq, allow_pickle=False)
+                            tmp_path.replace(out_path)
+                            done += 1
+                        except Exception as exc:
+                            if tmp_path.exists():
+                                tmp_path.unlink(missing_ok=True)
+                            tqdm.write(f"[!] 추출 실패 ({mp4.name}): {exc}")
                             failed += 1
                             failed_names.append(mp4.name)
-                            continue
-                        np.save(tmp_path, seq, allow_pickle=False)
-                        tmp_path.replace(out_path)
-                        done += 1
-                    except Exception as exc:
-                        if tmp_path.exists():
-                            tmp_path.unlink(missing_ok=True)
-                        tqdm.write(f"[!] 추출 실패 ({mp4.name}): {exc}")
-                        failed += 1
-                        failed_names.append(mp4.name)
-            else:
-                todo_items = []
-                for mp4 in mp4s:
-                    if (save_dir / f"{mp4.stem}.npy").exists():
-                        skipped += 1
-                    else:
-                        todo_items.append((str(mp4), str(save_dir)))
+                else:
+                    todo_items = []
+                    for mp4 in mp4s:
+                        if (save_dir / f"{mp4.stem}.npy").exists():
+                            skipped += 1
+                        else:
+                            todo_items.append((str(mp4), str(save_dir)))
 
-                if todo_items:
-                    with ProcessPoolExecutor(
-                        max_workers=workers,
-                        initializer=_init_worker,
-                        initargs=(rtm_mode, device, det_interval),
-                    ) as pool:
+                    if todo_items:
+                        assert pool is not None
                         futures = [pool.submit(_process_one_video, item) for item in todo_items]
                         for fut in tqdm(
                             as_completed(futures),
@@ -262,51 +268,54 @@ def run_batch(
                                 failed_names.append(name)
                                 tqdm.write(f"[!] 추출 실패 ({name}): {err}")
 
-            elapsed = round(time.time() - started, 1)
-            verified_ok = (failed == 0) and (limit_per_zip == 0) and ((done + skipped) == mp4_count)
+                elapsed = round(time.time() - started, 1)
+                verified_ok = (failed == 0) and (limit_per_zip == 0) and ((done + skipped) == mp4_count)
 
-            # 임시 압축 해제 폴더 정리
-            if extract_dir.exists():
-                shutil.rmtree(extract_dir)
+                # 임시 압축 해제 폴더 정리
+                if extract_dir.exists():
+                    shutil.rmtree(extract_dir)
 
-            deleted_zip = False
-            if delete_zip and verified_ok:
-                zip_path.unlink()
-                deleted_zip = True
-                print(f"[*] 검증 통과 -> 원본 zip 삭제 완료: {zip_path.name}")
-            elif delete_zip and not verified_ok:
+                deleted_zip = False
+                if delete_zip and verified_ok:
+                    zip_path.unlink()
+                    deleted_zip = True
+                    print(f"[*] 검증 통과 -> 원본 zip 삭제 완료: {zip_path.name}")
+                elif delete_zip and not verified_ok:
+                    print(
+                        f"[!] 검증 미통과 (done={done}, skipped={skipped}, failed={failed}, "
+                        f"mp4={mp4_count}, limit={limit_per_zip}) -> 원본 zip 보존: {zip_path.name}"
+                    )
+
+                progress[zip_path.name] = {
+                    "completed": verified_ok,
+                    "mp4_count": mp4_count,
+                    "done": done,
+                    "skipped": skipped,
+                    "failed": failed,
+                    "failed_samples": failed_names[:20],
+                    "deleted_zip": deleted_zip,
+                    "elapsed_sec": elapsed,
+                }
+                save_progress(progress)
                 print(
-                    f"[!] 검증 미통과 (done={done}, skipped={skipped}, failed={failed}, "
-                    f"mp4={mp4_count}, limit={limit_per_zip}) -> 원본 zip 보존: {zip_path.name}"
+                    f"[v] 완료 ({elapsed}s) | 신규 {done:,} | 기존 {skipped:,} | "
+                    f"실패 {failed:,} | zip삭제={deleted_zip}"
                 )
 
-            progress[zip_path.name] = {
-                "completed": verified_ok,
-                "mp4_count": mp4_count,
-                "done": done,
-                "skipped": skipped,
-                "failed": failed,
-                "failed_samples": failed_names[:20],
-                "deleted_zip": deleted_zip,
-                "elapsed_sec": elapsed,
-            }
-            save_progress(progress)
-            print(
-                f"[v] 완료 ({elapsed}s) | 신규 {done:,} | 기존 {skipped:,} | "
-                f"실패 {failed:,} | zip삭제={deleted_zip}"
-            )
-
-        except Exception as exc:
-            print(f"[!] zip 처리 오류 ({zip_path.name}): {exc}")
-            if extract_dir.exists():
-                shutil.rmtree(extract_dir, ignore_errors=True)
-            progress[zip_path.name] = {
-                "completed": False,
-                "error": str(exc),
-                "deleted_zip": False,
-                "elapsed_sec": round(time.time() - started, 1),
-            }
-            save_progress(progress)
+            except Exception as exc:
+                print(f"[!] zip 처리 오류 ({zip_path.name}): {exc}")
+                if extract_dir.exists():
+                    shutil.rmtree(extract_dir, ignore_errors=True)
+                progress[zip_path.name] = {
+                    "completed": False,
+                    "error": str(exc),
+                    "deleted_zip": False,
+                    "elapsed_sec": round(time.time() - started, 1),
+                }
+                save_progress(progress)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
 
 def main() -> None:

@@ -160,9 +160,17 @@ class RTMPoseWholebodyTracker:
                 )
                 if need_det:
                     bboxes = self.model.det_model(frame)
-                    cached_bboxes = bboxes
+                    cached_bboxes = (
+                        bboxes.copy()
+                        if hasattr(bboxes, "copy")
+                        else [b.copy() if hasattr(b, "copy") else b for b in bboxes]
+                    )
                 else:
-                    bboxes = cached_bboxes
+                    bboxes = (
+                        cached_bboxes.copy()
+                        if hasattr(cached_bboxes, "copy")
+                        else [b.copy() if hasattr(b, "copy") else b for b in cached_bboxes]
+                    )
 
                 keypoints, scores = self.model.pose_model(frame, bboxes=bboxes)
                 kp, sc = _select_main_person(np.asarray(keypoints), np.asarray(scores))
