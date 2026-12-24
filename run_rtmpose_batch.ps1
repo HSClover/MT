@@ -9,6 +9,8 @@ Write-Host "Using venv Python: $((Get-Command python).Source)" -ForegroundColor 
   --delete-zip `
   --rtm-mode balanced `
   --device cuda `
+  --workers 3 `
+  --det-interval 5 `
   --build-cache `
   --classes 200 `
   --min-samples 2

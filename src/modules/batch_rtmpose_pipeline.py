@@ -14,13 +14,15 @@ rtmpose_extractor.py cache + word_extractor.py train --rtmpose 로 전체를 섞
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
 import time
 import zipfile
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from tqdm import tqdm
@@ -104,11 +106,48 @@ def extract_zip_safe(zip_path: Path, dest_dir: Path) -> int:
     return len(mp4s)
 
 
+_WORKER_TRACKER: Optional[RTMPoseWholebodyTracker] = None
+_WORKER_DET_INTERVAL: int = 5
+
+
+def _init_worker(rtm_mode: str, device: str, det_interval: int) -> None:
+    global _WORKER_TRACKER, _WORKER_DET_INTERVAL
+    _WORKER_DET_INTERVAL = max(1, int(det_interval))
+    _WORKER_TRACKER = RTMPoseWholebodyTracker(mode=rtm_mode, device=device)
+
+
+def _process_one_video(args: Tuple[str, str]) -> Tuple[str, str, str]:
+    """(status, video_name, error_msg) 반환. status in {'done', 'skipped', 'failed'}."""
+    mp4_str, save_dir_str = args
+    mp4 = Path(mp4_str)
+    save_dir = Path(save_dir_str)
+    out_path = save_dir / f"{mp4.stem}.npy"
+    if out_path.exists():
+        return "skipped", mp4.name, ""
+
+    tmp_path = save_dir / f"{mp4.stem}.{os.getpid()}.tmp.npy"
+    try:
+        if _WORKER_TRACKER is None:
+            raise RuntimeError("Worker tracker not initialized")
+        seq = _WORKER_TRACKER.extract_video(mp4, det_interval=_WORKER_DET_INTERVAL)
+        if len(seq) == 0:
+            return "failed", mp4.name, "0 frames extracted"
+        np.save(tmp_path, seq, allow_pickle=False)
+        tmp_path.replace(out_path)
+        return "done", mp4.name, ""
+    except Exception as exc:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        return "failed", mp4.name, str(exc)
+
+
 def run_batch(
     raw_dir: Path = RAW_DATA_DIR,
     save_dir: Path = RTMPOSE_KEYPOINTS_DIR,
     rtm_mode: str = "balanced",
     device: str = "cuda",
+    workers: int = 3,
+    det_interval: int = 5,
     delete_zip: bool = False,
     only: str = "",
     exclude: str = "",
@@ -132,16 +171,19 @@ def run_batch(
     if max_zips > 0:
         pending = pending[:max_zips]
 
+    workers = max(1, int(workers))
+    det_interval = max(1, int(det_interval))
     print(
         f"[*] 대상 원천 zip: {len(zips)}개 | 완료: {len(zips) - len(pending)}개 | "
-        f"처리 예정: {len(pending)}개 (delete_zip={delete_zip}, mode={rtm_mode}, device={device})"
+        f"처리 예정: {len(pending)}개 (workers={workers}, det_interval={det_interval}, "
+        f"delete_zip={delete_zip}, mode={rtm_mode}, device={device})"
     )
     if not pending:
         print("[v] 처리할 원천 zip이 없습니다.")
         return
 
     save_dir.mkdir(parents=True, exist_ok=True)
-    tracker = RTMPoseWholebodyTracker(mode=rtm_mode, device=device)
+    tracker = RTMPoseWholebodyTracker(mode=rtm_mode, device=device) if workers == 1 else None
 
     for idx, zip_path in enumerate(pending, start=1):
         started = time.time()
@@ -167,27 +209,58 @@ def run_batch(
             failed = 0
             failed_names: List[str] = []
 
-            for mp4 in tqdm(mp4s, desc=f"RTMPose {zip_path.stem}"):
-                out_path = save_dir / f"{mp4.stem}.npy"
-                if out_path.exists():
-                    skipped += 1
-                    continue
-                tmp_path = save_dir / f"{mp4.stem}.tmp.npy"
-                try:
-                    seq = tracker.extract_video(mp4)
-                    if len(seq) == 0:
+            if workers == 1:
+                assert tracker is not None
+                for mp4 in tqdm(mp4s, desc=f"RTMPose {zip_path.stem}"):
+                    out_path = save_dir / f"{mp4.stem}.npy"
+                    if out_path.exists():
+                        skipped += 1
+                        continue
+                    tmp_path = save_dir / f"{mp4.stem}.tmp.npy"
+                    try:
+                        seq = tracker.extract_video(mp4, det_interval=det_interval)
+                        if len(seq) == 0:
+                            failed += 1
+                            failed_names.append(mp4.name)
+                            continue
+                        np.save(tmp_path, seq, allow_pickle=False)
+                        tmp_path.replace(out_path)
+                        done += 1
+                    except Exception as exc:
+                        if tmp_path.exists():
+                            tmp_path.unlink(missing_ok=True)
+                        tqdm.write(f"[!] 추출 실패 ({mp4.name}): {exc}")
                         failed += 1
                         failed_names.append(mp4.name)
-                        continue
-                    np.save(tmp_path, seq, allow_pickle=False)
-                    tmp_path.replace(out_path)
-                    done += 1
-                except Exception as exc:
-                    if tmp_path.exists():
-                        tmp_path.unlink(missing_ok=True)
-                    tqdm.write(f"[!] 추출 실패 ({mp4.name}): {exc}")
-                    failed += 1
-                    failed_names.append(mp4.name)
+            else:
+                todo_items = []
+                for mp4 in mp4s:
+                    if (save_dir / f"{mp4.stem}.npy").exists():
+                        skipped += 1
+                    else:
+                        todo_items.append((str(mp4), str(save_dir)))
+
+                if todo_items:
+                    with ProcessPoolExecutor(
+                        max_workers=workers,
+                        initializer=_init_worker,
+                        initargs=(rtm_mode, device, det_interval),
+                    ) as pool:
+                        futures = [pool.submit(_process_one_video, item) for item in todo_items]
+                        for fut in tqdm(
+                            as_completed(futures),
+                            total=len(futures),
+                            desc=f"RTMPose(x{workers}) {zip_path.stem}",
+                        ):
+                            status, name, err = fut.result()
+                            if status == "done":
+                                done += 1
+                            elif status == "skipped":
+                                skipped += 1
+                            else:
+                                failed += 1
+                                failed_names.append(name)
+                                tqdm.write(f"[!] 추출 실패 ({name}): {err}")
 
             elapsed = round(time.time() - started, 1)
             verified_ok = (failed == 0) and (limit_per_zip == 0) and ((done + skipped) == mp4_count)
@@ -243,6 +316,8 @@ def main() -> None:
     parser.add_argument("--morpheme-dir", type=Path, default=DEFAULT_MORPHEME_DIR)
     parser.add_argument("--rtm-mode", choices=("performance", "balanced", "lightweight"), default="balanced")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--workers", type=int, default=3, help="병렬 추출 워커 수(1=단일 프로세스)")
+    parser.add_argument("--det-interval", type=int, default=5, help="사람 검출기(yolox) 실행 주기(프레임 단위)")
     parser.add_argument("--delete-zip", action="store_true", help="검증 통과 시 원본 zip 삭제")
     parser.add_argument("--only", default="", help="특정 문자열을 포함한 zip만 처리")
     parser.add_argument("--exclude", default="", help="특정 문자열을 포함한 zip은 제외")
@@ -258,6 +333,8 @@ def main() -> None:
         save_dir=args.save_dir,
         rtm_mode=args.rtm_mode,
         device=args.device,
+        workers=args.workers,
+        det_interval=args.det_interval,
         delete_zip=args.delete_zip,
         only=args.only,
         exclude=args.exclude,
