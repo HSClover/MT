@@ -19,6 +19,7 @@ Windows에서는 최상위 폴더의 `.bat` 파일을 더블클릭해 `venv` 환
 
 | 파일 | 설명 |
 | :--- | :--- |
+| `extract_rtmpose.bat` | **추가 학습용** 원천 MP4 `.zip` 순차 해제 → RTMPose 133점 `.npy` 추출 → 캐시 갱신 (`run_rtmpose_batch.ps1` 실행, 기존 `.npy` 자동 건너뜀) |
 | `train_rtmpose.bat` | RTMPose 133점 모델 학습(`train`) → 검증(`eval`) → 신뢰도 스윕(`sweep`) 순차 실행 |
 | `start_server_rtmpose.bat` | Android 앱 연결용 RTMPose 133점 추론 서버 시작 (`0.0.0.0:8000`) |
 | `start_webcam_rtmpose.bat` | PC 웹캠 기반 RTMPose 133점 실시간 수어 인식 실행 |
@@ -47,7 +48,8 @@ Python 3.12 가상환경(`venv`)에서 의존성을 설치합니다.
 COCO-WholeBody 133점(몸 17 + 발 6 + 얼굴 68 + 양손 42, 속도 포함 798차원)을 기준으로 추출·학습합니다.
 
 ```powershell
-# 1. 원천 MP4 zip 순차 해제 -> 133점 .npy 추출 -> 캐시(feat_cache_rtmpose) 빌드
+# 1. [추가 학습용] 새 원천 MP4 zip 순차 해제 -> 133점 .npy 추출 -> 캐시(feat_cache_rtmpose) 갱신
+#    (extract_rtmpose.bat 더블클릭 또는 아래 명령 실행)
 powershell -NoExit -ExecutionPolicy Bypass -File "M:\MT\run_rtmpose_batch.ps1"
 
 # 2. 모델 학습 / 검증 / 신뢰도 게이트 스윕 (또는 train_rtmpose.bat 더블클릭)
