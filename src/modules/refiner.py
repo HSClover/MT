@@ -120,7 +120,7 @@ class AsyncSignRefiner:
                 decoded = self.tokenizer.decode(output_ids[0], skip_special_tokens=True).strip()
                 if decoded:
                     return decoded if decoded.endswith((".", "?", "!")) else decoded + "."
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[!] KoBART 문장 교정 추론 오류 (규칙 폴백 사용): {exc}")
 
         return raw_text + "."

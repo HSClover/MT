@@ -130,6 +130,9 @@ class ServerControlWindow:
     def _append_log(self, message: str) -> None:
         self.log_text.configure(state="normal")
         self.log_text.insert("end", message + "\n")
+        line_count = int(self.log_text.index("end-1c").split(".")[0])
+        if line_count > 1000:
+            self.log_text.delete("1.0", f"{line_count - 1000}.0")
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 

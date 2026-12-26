@@ -18,7 +18,7 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent.parent
@@ -27,11 +27,70 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.config import PROCESSED_DATA_DIR, LABEL_MAP_PATH
 from src.modules.gloss_text import gloss_surface as gloss_surface_of
-from src.modules.build_feature_cache import (
-    MERGED_JSON_PATH,
-    gestures_of,
-    iter_json_object_items,
-)
+
+MERGED_JSON_PATH = PROCESSED_DATA_DIR / "merged_nikl_data.json"
+READ_SIZE = 8 * 1024 * 1024
+
+
+def iter_json_object_items(path: Path) -> Iterator[Tuple[str, dict]]:
+    decoder = json.JSONDecoder()
+    with open(path, "r", encoding="utf-8") as fh:
+        buf = fh.read(READ_SIZE)
+        pos = 0
+
+        def refill() -> bool:
+            nonlocal buf, pos
+            chunk = fh.read(READ_SIZE)
+            if not chunk:
+                buf, pos = buf[pos:], 0
+                return False
+            buf, pos = buf[pos:] + chunk, 0
+            return True
+
+        def skip_ws() -> None:
+            nonlocal pos
+            while True:
+                while pos < len(buf) and buf[pos] in " \t\r\n":
+                    pos += 1
+                if pos < len(buf) or not refill():
+                    return
+
+        def decode_value() -> Tuple[object, int]:
+            nonlocal pos
+            while True:
+                try:
+                    return decoder.raw_decode(buf, pos)
+                except json.JSONDecodeError:
+                    if not refill():
+                        raise
+
+        skip_ws()
+        if pos >= len(buf) or buf[pos] != "{":
+            raise ValueError(f"최상위 JSON은 객체여야 합니다: {path}")
+        pos += 1
+
+        while True:
+            skip_ws()
+            if pos >= len(buf) or buf[pos] == "}":
+                return
+            if buf[pos] == ",":
+                pos += 1
+                continue
+            key, pos = decode_value()
+            skip_ws()
+            if pos >= len(buf) or buf[pos] != ":":
+                raise ValueError(f"키 '{key}' 뒤에 콜론이 없습니다")
+            pos += 1
+            skip_ws()
+            value, pos = decode_value()
+            yield str(key), value
+
+
+def gestures_of(item: dict) -> List[dict]:
+    content = item.get("content") or {}
+    script = content.get("sign_script") or {}
+    gestures = script.get("sign_gestures_strong") or []
+    return gestures if isinstance(gestures, list) else []
 
 TRAIN_JSONL = PROCESSED_DATA_DIR / "refiner_train.jsonl"
 VAL_JSONL = PROCESSED_DATA_DIR / "refiner_val.jsonl"

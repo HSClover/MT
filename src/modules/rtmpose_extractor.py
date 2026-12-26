@@ -132,20 +132,58 @@ class RTMPoseWholebodyTracker:
         norm = normalize_wholebody_133(kp, sc)
         return norm, raw
 
-    def extract_video(self, video_path: Path) -> np.ndarray:
-        """MP4 영상 -> 정규화된 (T, 399) float32 배열."""
+    def extract_video(self, video_path: Path, det_interval: int = 5) -> np.ndarray:
+        """MP4 영상 -> 정규화된 (T, 399) float32 배열.
+
+        det_interval > 1 이면 매 프레임 yolox 사람 검출을 돌리지 않고
+        캐시된 bbox로 pose_model만 실행해 품질 손실 없이 추출 속도를 높인다.
+        """
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise OSError(f"영상을 열 수 없습니다: {video_path}")
 
+        interval = max(1, int(det_interval))
+        cached_bboxes = None
         frames: List[np.ndarray] = []
+        frame_idx = 0
         try:
             while True:
                 ok, frame = cap.read()
                 if not ok:
                     break
-                norm, _raw = self.detect_frame(frame)
-                frames.append(norm)
+
+                need_det = (
+                    interval == 1
+                    or cached_bboxes is None
+                    or len(cached_bboxes) == 0
+                    or (frame_idx % interval == 0)
+                )
+                if need_det:
+                    bboxes = self.model.det_model(frame)
+                    cached_bboxes = (
+                        bboxes.copy()
+                        if hasattr(bboxes, "copy")
+                        else [b.copy() if hasattr(b, "copy") else b for b in bboxes]
+                    )
+                else:
+                    bboxes = (
+                        cached_bboxes.copy()
+                        if hasattr(cached_bboxes, "copy")
+                        else [b.copy() if hasattr(b, "copy") else b for b in cached_bboxes]
+                    )
+
+                keypoints, scores = self.model.pose_model(frame, bboxes=bboxes)
+                kp, sc = _select_main_person(np.asarray(keypoints), np.asarray(scores))
+
+                # 캐시된 bbox로 추론했는데 신뢰도가 낮으면 즉시 재검출
+                if not need_det and (len(sc) == 0 or float(np.mean(sc)) < 0.25):
+                    bboxes = self.model.det_model(frame)
+                    cached_bboxes = bboxes
+                    keypoints, scores = self.model.pose_model(frame, bboxes=bboxes)
+                    kp, sc = _select_main_person(np.asarray(keypoints), np.asarray(scores))
+
+                frames.append(normalize_wholebody_133(kp, sc))
+                frame_idx += 1
         finally:
             cap.release()
 
@@ -172,6 +210,7 @@ def extract_dataset(
     backend: str = "onnxruntime",
     device: str = "cuda",
     limit: int = 0,
+    det_interval: int = 5,
 ) -> int:
     save_dir.mkdir(parents=True, exist_ok=True)
     videos = find_videos(video_root, limit=limit)
@@ -194,7 +233,7 @@ def extract_dataset(
         out_path = save_dir / f"{video_path.stem}.npy"
         tmp_path = save_dir / f"{video_path.stem}.tmp.npy"
         try:
-            seq = tracker.extract_video(video_path)
+            seq = tracker.extract_video(video_path, det_interval=det_interval)
             if len(seq) == 0:
                 failed += 1
                 continue
@@ -383,6 +422,7 @@ def main() -> None:
     parser.add_argument("--npy-dir", type=Path, default=RTMPOSE_KEYPOINTS_DIR)
     parser.add_argument("--rtm-mode", choices=("performance", "balanced", "lightweight"), default="balanced")
     parser.add_argument("--device", default="cuda", help="cuda 또는 cpu")
+    parser.add_argument("--det-interval", type=int, default=5, help="사람 검출기(yolox) 실행 주기(프레임 단위)")
     parser.add_argument("--limit", type=int, default=0, help="처리할 영상 수 상한(0=전체)")
     parser.add_argument("--classes", type=int, default=100, help="상위 클래스 수(0=전체)")
     parser.add_argument("--min-samples", type=int, default=2, help="클래스당 최소 샘플 수")
@@ -396,6 +436,7 @@ def main() -> None:
             mode=args.rtm_mode,
             device=args.device,
             limit=args.limit,
+            det_interval=args.det_interval,
         )
     if args.mode in ("cache", "all"):
         build_cache(
