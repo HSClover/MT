@@ -74,3 +74,14 @@ $env:MT_HAND_AWARE = "1"
 ```
 
 GUI 서버도 동일한 환경 변수를 사용합니다. Android 앱의 **관절 보기**에는 몸 관절과 검출된 손가락 21점 뼈대가 표시됩니다.
+
+## 빠른 실행 (.bat 런처)
+
+Windows에서는 저장소 최상위 폴더의 `.bat` 파일을 더블클릭해 `venv` 환경과 `MT_RTMPOSE=1`(RTMPose 133점 모드)으로 바로 실행할 수 있습니다.
+
+| 파일 | 설명 |
+| :--- | :--- |
+| `train_rtmpose.bat` | RTMPose 133점 모델 학습(`train`) → 검증(`eval`) → 신뢰도 임계값 스윕(`sweep`) 순차 실행 |
+| `start_server_rtmpose.bat` | Android 앱 연결용 RTMPose 133점 추론 서버 시작 (`0.0.0.0:8000`) |
+| `start_webcam_rtmpose.bat` | PC 웹캠 기반 RTMPose 133점 실시간 수어 인식 실행 |
+| `start_gui.bat` | 웹캠·Android 서버 통합 GUI 런처(`main_gui.py`) 실행 |
