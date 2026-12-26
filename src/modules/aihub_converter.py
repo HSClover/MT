@@ -47,6 +47,11 @@ from src.modules.aihub_config import (
     AIHUB_TOTAL_POINTS,
 )
 from src.modules.features import extract_features_with_velocity
+from src.modules.rtmpose_extractor import (
+    index_morpheme_files,
+    pad_or_trim,
+    parse_morpheme_labels,
+)
 
 DEFAULT_KEYPOINT_ROOT = RAW_DATA_DIR / "수어 영상" / "1.Training" / "01_crowd_keypoint"
 DEFAULT_MORPHEME_ROOT = RAW_DATA_DIR / "수어 영상" / "1.Training" / "morpheme"
@@ -131,38 +136,6 @@ def load_video_sequence(video_dir: Path, executor: ThreadPoolExecutor | None = N
     return np.asarray([normalize_openpose_137(f) for f in raw_frames], dtype=np.float32)
 
 
-def index_morpheme_files(morpheme_root: Path) -> Dict[str, Path]:
-    """<video_id> -> *_morpheme.json 경로 맵 생성."""
-    index: Dict[str, Path] = {}
-    if not morpheme_root.exists():
-        return index
-    for fp in morpheme_root.rglob("*_morpheme.json"):
-        stem = fp.name[: -len("_morpheme.json")]
-        index[stem] = fp
-    return index
-
-
-def parse_morpheme_labels(morpheme_path: Path) -> Tuple[float, List[Tuple[str, float, float]]]:
-    """(duration_sec, [(label_name, start_sec, end_sec), ...]) 반환."""
-    with open(morpheme_path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    duration = float((data.get("metaData") or {}).get("duration") or 0.0)
-    segments: List[Tuple[str, float, float]] = []
-    for entry in data.get("data") or []:
-        start = float(entry.get("start") or 0.0)
-        end = float(entry.get("end") or 0.0)
-        if end <= start:
-            continue
-        attrs = entry.get("attributes") or []
-        if not attrs:
-            continue
-        name = str(attrs[0].get("name") or "").strip()
-        if not name:
-            continue
-        segments.append((name, start, end))
-    return duration, segments
-
-
 def collect_video_dirs(keypoint_root: Path, limit: int = 0) -> List[Path]:
     """01_crowd_keypoint/<shard>/<video_id> 디렉터리 목록 수집."""
     dirs: List[Path] = []
@@ -175,13 +148,6 @@ def collect_video_dirs(keypoint_root: Path, limit: int = 0) -> List[Path]:
                 if limit and len(dirs) >= limit:
                     return dirs
     return dirs
-
-
-def pad_or_trim(seq: np.ndarray, target_len: int = FIXED_SEQ_LEN) -> np.ndarray:
-    if len(seq) < target_len:
-        pad_len = target_len - len(seq)
-        return np.pad(seq, ((0, pad_len), (0, 0)), mode="constant")
-    return seq[:target_len]
 
 
 def convert_and_build(

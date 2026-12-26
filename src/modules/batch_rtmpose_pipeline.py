@@ -141,6 +141,16 @@ def _process_one_video(args: Tuple[str, str]) -> Tuple[str, str, str]:
         return "failed", mp4.name, str(exc)
 
 
+def _should_skip_zip(entry: Optional[dict], retry_failed: bool) -> bool:
+    if not entry:
+        return False
+    if entry.get("completed", False):
+        return True
+    if not retry_failed and int(entry.get("failed", 0)) > 0 and (int(entry.get("done", 0)) + int(entry.get("skipped", 0))) > 0:
+        return True
+    return False
+
+
 def run_batch(
     raw_dir: Path = RAW_DATA_DIR,
     save_dir: Path = RTMPOSE_KEYPOINTS_DIR,
@@ -149,6 +159,7 @@ def run_batch(
     workers: int = 3,
     det_interval: int = 5,
     delete_zip: bool = False,
+    retry_failed: bool = False,
     only: str = "",
     exclude: str = "",
     max_zips: int = 0,
@@ -167,7 +178,7 @@ def run_batch(
         zips.sort(key=lambda p: p.name)
 
     progress = load_progress()
-    pending = [z for z in zips if not progress.get(z.name, {}).get("completed", False)]
+    pending = [z for z in zips if not _should_skip_zip(progress.get(z.name), retry_failed=retry_failed)]
     if max_zips > 0:
         pending = pending[:max_zips]
 
@@ -328,6 +339,7 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=3, help="병렬 추출 워커 수(1=단일 프로세스)")
     parser.add_argument("--det-interval", type=int, default=5, help="사람 검출기(yolox) 실행 주기(프레임 단위)")
     parser.add_argument("--delete-zip", action="store_true", help="검증 통과 시 원본 zip 삭제")
+    parser.add_argument("--retry-failed", action="store_true", help="이전 실행에서 일부 손상 파일로 실패했던 zip도 재시도")
     parser.add_argument("--only", default="", help="특정 문자열을 포함한 zip만 처리")
     parser.add_argument("--exclude", default="", help="특정 문자열을 포함한 zip은 제외")
     parser.add_argument("--max-zips", type=int, default=0, help="최대 처리 zip 수(0=전체)")
@@ -345,6 +357,7 @@ def main() -> None:
         workers=args.workers,
         det_interval=args.det_interval,
         delete_zip=args.delete_zip,
+        retry_failed=args.retry_failed,
         only=args.only,
         exclude=args.exclude,
         max_zips=args.max_zips,

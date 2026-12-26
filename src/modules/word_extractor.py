@@ -552,7 +552,7 @@ def evaluate_word_model(
         return -1.0
 
     model = SignLanguageClassifier(input_dim=input_dim, num_classes=num_classes).to(device)
-    model.load_state_dict(torch.load(model_path, map_location=device))
+    model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
     model.eval()
 
     id2name: Dict[int, str] = {}
@@ -637,7 +637,7 @@ def sweep_confidence_threshold(
         return {}
 
     model = SignLanguageClassifier(input_dim=input_dim, num_classes=num_classes).to(device)
-    model.load_state_dict(torch.load(model_path, map_location=device))
+    model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
     model.eval()
 
     id2name: Dict[int, str] = {}
