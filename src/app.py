@@ -14,7 +14,6 @@ import numpy as np
 import torch
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
-from ultralytics import YOLO
 
 CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent
@@ -22,22 +21,15 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import (
-    YOLO_MODEL_PATH,
-    SIGN_MODEL_PATH,
     LABEL_MAP_PATH,
-    INPUT_DIM,
     SLIDING_WINDOW_SIZE,
     SLIDING_STEP,
     CONFIDENCE_THRESHOLD,
 )
-from src.modules.hand_config import HAND_INPUT_DIM, HAND_LANDMARKER_MODEL_PATH, HAND_SIGN_MODEL_PATH
-from src.modules.hand_features import normalize_combined_keypoints
-from src.modules.hand_tracker import HandLandmarkTracker
 from src.modules.rtmpose_config import RTMPOSE_INPUT_DIM, RTMPOSE_SIGN_MODEL_PATH
 from src.modules.rtmpose_extractor import RTMPoseWholebodyTracker
 from src.modules import (
     SignLanguageClassifier,
-    normalize_keypoints,
     extract_features_with_velocity,
     AsyncSignRefiner,
 )
@@ -293,15 +285,13 @@ async def get():
 
 
 def _get_or_load_shared_models(
-    cache: Dict[Tuple[str, str, str, str], Dict[str, Any]],
-    mode: str,
+    cache: Dict[Tuple[str, str, str], Dict[str, Any]],
     model_path: Path,
     label_map_path: Path,
-    input_dim: int,
     device: torch.device,
 ) -> Dict[str, Any]:
-    """공용 AI 모델(분류기, 포즈 추출기)을 최초 1회만 로드해 연결 간 공유한다."""
-    cache_key = (mode, str(model_path), str(label_map_path), str(device))
+    """공용 AI 모델(분류기, RTMPose 133점 추출기)을 최초 1회만 로드해 연결 간 공유한다."""
+    cache_key = (str(model_path), str(label_map_path), str(device))
     with _MODEL_CACHE_LOCK:
         bundle = cache.get(cache_key)
         if bundle is not None:
@@ -310,19 +300,16 @@ def _get_or_load_shared_models(
         with open(label_map_path, "r", encoding="utf-8") as f:
             id2label: Dict[int, str] = {int(k): str(v) for k, v in json.load(f).items()}
 
-        classifier = SignLanguageClassifier(input_dim=input_dim, num_classes=len(id2label)).to(device)
+        classifier = SignLanguageClassifier(
+            input_dim=RTMPOSE_INPUT_DIM, num_classes=len(id2label)
+        ).to(device)
         classifier.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
         classifier.eval()
 
         bundle = {
             "id2label": id2label,
             "classifier": classifier,
-            "yolo_model": None if mode == "rtmpose" else YOLO(str(YOLO_MODEL_PATH)),
-            "rtmpose_tracker": (
-                RTMPoseWholebodyTracker(mode="balanced", device=device.type)
-                if mode == "rtmpose"
-                else None
-            ),
+            "rtmpose_tracker": RTMPoseWholebodyTracker(mode="balanced", device=device.type),
             "infer_lock": threading.Lock(),
         }
         cache[cache_key] = bundle
@@ -356,18 +343,14 @@ def _rtmpose_overlay(raw_133: np.ndarray, w: int, h: int) -> Tuple[List[List[flo
 
 def _process_ws_frame(
     img_bytes: bytes,
-    mode: str,
-    mirrored_input: bool,
     device: torch.device,
     bundle: Dict[str, Any],
-    hand_tracker: Optional[HandLandmarkTracker],
     refiner: AsyncSignRefiner,
     frame_buffer: deque,
-    hand_buffer: deque,
     detected_words: deque,
     frame_index: int,
 ) -> Optional[Dict[str, Any]]:
-    """동기 디코딩 + GPU/CPU 추론을 워커 스레드에서 실행한다."""
+    """동기 디코딩 + RTMPose 133점 추론을 워커 스레드에서 실행한다."""
     np_arr = np.frombuffer(img_bytes, np.uint8)
     frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
     if frame is None:
@@ -378,71 +361,24 @@ def _process_ws_frame(
     classifier = bundle["classifier"]
     infer_lock = bundle["infer_lock"]
 
-    ui_keypoints: List[List[float]] = []
-    hands_for_ui: Dict[str, List[List[float]]] = {"left": [], "right": []}
-    has_hand = False
-
-    if mode == "rtmpose":
-        with infer_lock:
-            norm_399, raw_133 = bundle["rtmpose_tracker"].detect_frame(frame)
-        ui_keypoints, hands_for_ui = _rtmpose_overlay(raw_133, w, h)
-        frame_buffer.append(norm_399)
-    else:
-        with infer_lock:
-            results: Any = bundle["yolo_model"](frame, verbose=False)
-
-        kpt_vector = np.zeros((51,), dtype=np.float32)
-        hand_landmarks = np.zeros((126,), dtype=np.float32)
-
-        if results and len(results) > 0 and getattr(results[0], "keypoints", None) is not None:
-            kpts_obj = results[0].keypoints
-            if kpts_obj.data is not None and len(kpts_obj.data) > 0:
-                kpts_data = kpts_obj.data[0].cpu().numpy()  # (17, 3)
-                kpt_vector = kpts_data.flatten()
-                ui_keypoints = [
-                    [round(float(pt[0]) / w, 4), round(float(pt[1]) / h, 4), round(float(pt[2]), 3)]
-                    for pt in kpts_data
-                ]
-
-        if hand_tracker is not None:
-            hand_result = hand_tracker.detect(
-                frame,
-                frame_index * 40,
-                mirrored_input=mirrored_input,
-            )
-            hand_landmarks = hand_result.landmarks.reshape(-1)
-            hands_for_ui = hand_result.for_overlay()
-            has_hand = hand_result.any_detected
-
-        frame_buffer.append(kpt_vector)
-        hand_buffer.append(hand_landmarks)
+    with infer_lock:
+        norm_399, raw_133 = bundle["rtmpose_tracker"].detect_frame(frame)
+    ui_keypoints, hands_for_ui = _rtmpose_overlay(raw_133, w, h)
+    frame_buffer.append(norm_399)
 
     next_frame_count = frame_index + 1
     if len(frame_buffer) == SLIDING_WINDOW_SIZE and next_frame_count % SLIDING_STEP == 0:
-        if mode != "hand" or has_hand:
-            if mode == "rtmpose":
-                norm_kpts = np.array(frame_buffer, dtype=np.float32)
-            elif mode == "hand":
-                norm_kpts = normalize_combined_keypoints(
-                    np.array(frame_buffer, dtype=np.float32),
-                    np.array(hand_buffer, dtype=np.float32),
-                    w,
-                    h,
-                )
-            else:
-                norm_kpts = normalize_keypoints(np.array(frame_buffer, dtype=np.float32))
+        features = extract_features_with_velocity(np.array(frame_buffer, dtype=np.float32))
+        input_tensor = torch.tensor(features, dtype=torch.float32).unsqueeze(0).to(device)
 
-            features = extract_features_with_velocity(norm_kpts)
-            input_tensor = torch.tensor(features, dtype=torch.float32).unsqueeze(0).to(device)
-
-            with infer_lock, torch.no_grad():
-                probs = torch.softmax(classifier(input_tensor), dim=1)
-                max_prob, pred_idx = torch.max(probs, 1)
-                if float(max_prob.item()) >= CONFIDENCE_THRESHOLD:
-                    word = id2label[int(pred_idx.item())]
-                    if not detected_words or detected_words[-1] != word:
-                        detected_words.append(word)
-                        refiner.push_word(word)
+        with infer_lock, torch.no_grad():
+            probs = torch.softmax(classifier(input_tensor), dim=1)
+            max_prob, pred_idx = torch.max(probs, 1)
+            if float(max_prob.item()) >= CONFIDENCE_THRESHOLD:
+                word = id2label[int(pred_idx.item())]
+                if not detected_words or detected_words[-1] != word:
+                    detected_words.append(word)
+                    refiner.push_word(word)
 
     return {
         "keypoints": ui_keypoints,
@@ -463,25 +399,11 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=1008, reason="Invalid mirrored setting")
         logger.error("[APP] CONNECTION REJECTED: invalid mirrored setting (%s)", client_host)
         return
-    mirrored_input = mirror_setting == "true"
 
-    use_rtmpose = os.environ.get("MT_RTMPOSE", "").strip() == "1"
-    hand_aware = (not use_rtmpose) and (os.environ.get("MT_HAND_AWARE", "").strip() == "1")
-    if use_rtmpose:
-        mode, model_path, input_dim = "rtmpose", RTMPOSE_SIGN_MODEL_PATH, RTMPOSE_INPUT_DIM
-    elif hand_aware:
-        mode, model_path, input_dim = "hand", HAND_SIGN_MODEL_PATH, HAND_INPUT_DIM
-    else:
-        mode, model_path, input_dim = "body", SIGN_MODEL_PATH, INPUT_DIM
-
+    model_path = RTMPOSE_SIGN_MODEL_PATH
     if not LABEL_MAP_PATH.exists() or not model_path.exists():
         logger.error("[APP] CONNECTION REJECTED: model files missing (%s, %s)", client_host, model_path)
         await websocket.close(code=1008, reason="Model file missing")
-        logger.info("[APP] DISCONNECTED: %s", client_host)
-        return
-    if hand_aware and not HAND_LANDMARKER_MODEL_PATH.exists():
-        logger.error("[APP] CONNECTION REJECTED: hand model file missing (%s)", client_host)
-        await websocket.close(code=1008, reason="Hand landmark model missing")
         logger.info("[APP] DISCONNECTED: %s", client_host)
         return
 
@@ -493,21 +415,16 @@ async def websocket_endpoint(websocket: WebSocket):
     bundle = await asyncio.to_thread(
         _get_or_load_shared_models,
         model_cache,
-        mode,
         model_path,
         LABEL_MAP_PATH,
-        input_dim,
         device,
     )
     refiner = AsyncSignRefiner(use_llm=True)
-    hand_tracker = HandLandmarkTracker() if hand_aware else None
-
     frame_buffer: deque = deque(maxlen=SLIDING_WINDOW_SIZE)
-    hand_buffer: deque = deque(maxlen=SLIDING_WINDOW_SIZE)
     detected_words: deque = deque(maxlen=5)
     frame_count = 0
 
-    logger.info("[APP] VIDEO STREAM READY: %s (mode=%s)", client_host, mode)
+    logger.info("[APP] VIDEO STREAM READY: %s (mode=rtmpose)", client_host)
 
     try:
         while True:
@@ -515,14 +432,10 @@ async def websocket_endpoint(websocket: WebSocket):
             payload = await asyncio.to_thread(
                 _process_ws_frame,
                 img_bytes,
-                mode,
-                mirrored_input,
                 device,
                 bundle,
-                hand_tracker,
                 refiner,
                 frame_buffer,
-                hand_buffer,
                 detected_words,
                 frame_count,
             )
@@ -536,6 +449,4 @@ async def websocket_endpoint(websocket: WebSocket):
         logger.exception("[APP] ERROR while processing connection: %s", client_host)
         raise
     finally:
-        if hand_tracker is not None:
-            hand_tracker.close()
         refiner.stop()

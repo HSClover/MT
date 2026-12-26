@@ -8,8 +8,7 @@ tracker는 ultralytics, word_extractor는 torch를 임포트한다. 특징 전�
 import importlib
 
 _LAZY_EXPORTS = {
-    "YOLOJointTracker": ".tracker",
-    "process_and_save_dataset": ".tracker",
+    "RTMPoseWholebodyTracker": ".rtmpose_extractor",
     "SignLanguageClassifier": ".model",
     "TemporalAttention": ".model",
     "normalize_keypoints": ".features",
