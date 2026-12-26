@@ -7,6 +7,7 @@ Write-Host "Using venv Python: $((Get-Command python).Source)" -ForegroundColor 
 & "M:\MT\venv\Scripts\python.exe" "src\modules\batch_rtmpose_pipeline.py" `
   --exclude syn `
   --delete-zip `
+  --max-failed-to-keep 10 `
   --rtm-mode balanced `
   --device cuda `
   --workers 3 `

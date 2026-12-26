@@ -40,6 +40,7 @@ from src.modules.rtmpose_extractor import (
 )
 
 TMP_EXTRACT_ROOT = RAW_DATA_DIR / "_tmp_extract"
+FAILED_VIDEOS_ROOT = RAW_DATA_DIR / "_failed_videos"
 PROGRESS_JSON = PROCESSED_DATA_DIR / "batch_rtmpose_progress.json"
 DEFAULT_MORPHEME_DIR = PROCESSED_DATA_DIR / "morpheme"
 
@@ -159,6 +160,7 @@ def run_batch(
     workers: int = 3,
     det_interval: int = 5,
     delete_zip: bool = False,
+    max_failed_to_keep: int = 10,
     retry_failed: bool = False,
     only: str = "",
     exclude: str = "",
@@ -280,7 +282,32 @@ def run_batch(
                                 tqdm.write(f"[!] 추출 실패 ({name}): {err}")
 
                 elapsed = round(time.time() - started, 1)
-                verified_ok = (failed == 0) and (limit_per_zip == 0) and ((done + skipped) == mp4_count)
+                accounted_all = (limit_per_zip == 0) and ((done + skipped + failed) == mp4_count)
+                can_keep_failed_only = (
+                    accounted_all
+                    and failed > 0
+                    and max_failed_to_keep > 0
+                    and failed <= max_failed_to_keep
+                )
+
+                saved_failed_videos: List[str] = []
+                if can_keep_failed_only:
+                    failed_out_dir = FAILED_VIDEOS_ROOT / zip_path.stem
+                    failed_out_dir.mkdir(parents=True, exist_ok=True)
+                    mp4_by_name = {p.name: p for p in mp4s}
+                    for fname in failed_names:
+                        src_mp4 = mp4_by_name.get(fname)
+                        if src_mp4 and src_mp4.is_file():
+                            dst_mp4 = failed_out_dir / fname
+                            shutil.copy2(src_mp4, dst_mp4)
+                            saved_failed_videos.append(str(dst_mp4))
+                    print(
+                        f"[*] 소수 실패 영상 {len(saved_failed_videos)}개 별도 보관 -> {failed_out_dir}"
+                    )
+
+                verified_ok = accounted_all and (
+                    failed == 0 or (can_keep_failed_only and len(saved_failed_videos) == failed)
+                )
 
                 # 임시 압축 해제 폴더 정리
                 if extract_dir.exists():
@@ -288,9 +315,12 @@ def run_batch(
 
                 deleted_zip = False
                 if delete_zip and verified_ok:
-                    zip_path.unlink()
-                    deleted_zip = True
-                    print(f"[*] 검증 통과 -> 원본 zip 삭제 완료: {zip_path.name}")
+                    try:
+                        zip_path.unlink()
+                        deleted_zip = True
+                        print(f"[*] 검증 통과 -> 원본 zip 삭제 완료: {zip_path.name}")
+                    except PermissionError as exc:
+                        print(f"[!] 파일 잠금으로 zip 삭제 실패({zip_path.name}): {exc}")
                 elif delete_zip and not verified_ok:
                     print(
                         f"[!] 검증 미통과 (done={done}, skipped={skipped}, failed={failed}, "
@@ -298,12 +328,13 @@ def run_batch(
                     )
 
                 progress[zip_path.name] = {
-                    "completed": verified_ok,
+                    "completed": verified_ok and (deleted_zip or not delete_zip),
                     "mp4_count": mp4_count,
                     "done": done,
                     "skipped": skipped,
                     "failed": failed,
                     "failed_samples": failed_names[:20],
+                    "saved_failed_videos": saved_failed_videos,
                     "deleted_zip": deleted_zip,
                     "elapsed_sec": elapsed,
                 }
@@ -339,6 +370,12 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=3, help="병렬 추출 워커 수(1=단일 프로세스)")
     parser.add_argument("--det-interval", type=int, default=5, help="사람 검출기(yolox) 실행 주기(프레임 단위)")
     parser.add_argument("--delete-zip", action="store_true", help="검증 통과 시 원본 zip 삭제")
+    parser.add_argument(
+        "--max-failed-to-keep",
+        type=int,
+        default=10,
+        help="실패 영상 수가 이 값 이하이면 실패 MP4만 _failed_videos/로 보관 후 원본 zip 삭제 (0=비활성)",
+    )
     parser.add_argument("--retry-failed", action="store_true", help="이전 실행에서 일부 손상 파일로 실패했던 zip도 재시도")
     parser.add_argument("--only", default="", help="특정 문자열을 포함한 zip만 처리")
     parser.add_argument("--exclude", default="", help="특정 문자열을 포함한 zip은 제외")
@@ -357,6 +394,7 @@ def main() -> None:
         workers=args.workers,
         det_interval=args.det_interval,
         delete_zip=args.delete_zip,
+        max_failed_to_keep=args.max_failed_to_keep,
         retry_failed=args.retry_failed,
         only=args.only,
         exclude=args.exclude,
