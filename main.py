@@ -1,4 +1,5 @@
 import argparse
+from functools import lru_cache
 import json
 import os
 import sys
@@ -6,7 +7,7 @@ import time
 from pathlib import Path
 from collections import deque
 from threading import Event, Thread
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -34,6 +35,8 @@ from src.modules.face_tracker import (
     FACE_LANDMARK_EDGES,
     FaceLandmarkTracker,
 )
+from src.modules.rtmpose_config import RTMPOSE_INPUT_DIM, RTMPOSE_SIGN_MODEL_PATH
+from src.modules.rtmpose_extractor import RTMPoseWholebodyTracker
 from src.modules import (
     SignLanguageClassifier,
     normalize_keypoints,
@@ -68,15 +71,30 @@ def _listen_for_quit(on_quit: Callable[[], None]) -> None:
             return
 
 
-def draw_korean_text(img: np.ndarray, text: str, position: tuple, font_size: int = 22, color=(255, 255, 255)) -> np.ndarray:
+@lru_cache(maxsize=8)
+def _load_korean_font(font_size: int):
+    try:
+        return ImageFont.truetype("malgun.ttf", font_size)
+    except IOError:
+        return ImageFont.load_default()
+
+
+def draw_korean_lines(
+    img: np.ndarray,
+    lines: Sequence[Tuple[str, tuple, int, tuple]],
+) -> np.ndarray:
+    """여러 줄의 한글 텍스트를 PIL 이미지 1회 변환으로 한꺼번에 그린다."""
+    if not lines:
+        return img
     img_pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(img_pil)
-    try:
-        font = ImageFont.truetype("malgun.ttf", font_size)
-    except IOError:
-        font = ImageFont.load_default()
-    draw.text(position, text, font=font, fill=color)
+    for text, position, font_size, color in lines:
+        draw.text(position, text, font=_load_korean_font(font_size), fill=color)
     return cv2.cvtColor(np.array(img_pil), cv2.COLOR_RGB2BGR)
+
+
+def draw_korean_text(img: np.ndarray, text: str, position: tuple, font_size: int = 22, color=(255, 255, 255)) -> np.ndarray:
+    return draw_korean_lines(img, [(text, position, font_size, color)])
 
 
 def draw_hand_landmarks(frame: np.ndarray, hand_frame: Any) -> np.ndarray:
@@ -112,18 +130,23 @@ def run_realtime_system():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[*] 추론 디바이스: {device}")
 
-    if not LABEL_MAP_PATH.exists() or not SIGN_MODEL_PATH.exists():
-        print("[!] 학습된 모델(sign_word_model.pt) 또는 label_map.json이 없습니다. 먼저 python src/pipeline.py를 실행하세요.")
+    use_rtmpose = os.environ.get("MT_RTMPOSE", "").strip() == "1"
+    model_path = RTMPOSE_SIGN_MODEL_PATH if use_rtmpose else SIGN_MODEL_PATH
+    input_dim = RTMPOSE_INPUT_DIM if use_rtmpose else INPUT_DIM
+
+    if not LABEL_MAP_PATH.exists() or not model_path.exists():
+        print(f"[!] 학습된 모델({model_path.name}) 또는 label_map.json이 없습니다. 먼저 모델을 학습하세요.")
         return
 
     with open(LABEL_MAP_PATH, "r", encoding="utf-8") as f:
         id2label: Dict[int, str] = {int(k): str(v) for k, v in json.load(f).items()}
 
-    classifier = SignLanguageClassifier(input_dim=INPUT_DIM, num_classes=len(id2label)).to(device)
-    classifier.load_state_dict(torch.load(SIGN_MODEL_PATH, map_location=device))
+    classifier = SignLanguageClassifier(input_dim=input_dim, num_classes=len(id2label)).to(device)
+    classifier.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
     classifier.eval()
 
-    yolo_model = YOLO(str(YOLO_MODEL_PATH))
+    yolo_model = None if use_rtmpose else YOLO(str(YOLO_MODEL_PATH))
+    rtmpose_tracker = RTMPoseWholebodyTracker(mode="balanced", device=device.type) if use_rtmpose else None
     refiner = AsyncSignRefiner(use_llm=True)
 
     hand_tracker = None
@@ -133,17 +156,20 @@ def run_realtime_system():
     detected_words_history: deque = deque(maxlen=5)
     frame_count = 0
     try:
-        if HAND_LANDMARKER_MODEL_PATH.is_file():
-            hand_tracker = HandLandmarkTracker()
-            print("[*] 손가락 21개 관절 추적 활성화")
-        else:
-            print(f"[!] 손 관절 모델이 없어 손 추적을 건너뜁니다: {HAND_LANDMARKER_MODEL_PATH}")
+        if not use_rtmpose:
+            if HAND_LANDMARKER_MODEL_PATH.is_file():
+                hand_tracker = HandLandmarkTracker()
+                print("[*] 손가락 21개 관절 추적 활성화")
+            else:
+                print(f"[!] 손 관절 모델이 없어 손 추적을 건너뜁니다: {HAND_LANDMARKER_MODEL_PATH}")
 
-        if FACE_LANDMARKER_MODEL_PATH.is_file():
-            face_tracker = FaceLandmarkTracker()
-            print("[*] 얼굴 랜드마크 및 표정 추적 활성화")
+            if FACE_LANDMARKER_MODEL_PATH.is_file():
+                face_tracker = FaceLandmarkTracker()
+                print("[*] 얼굴 랜드마크 및 표정 추적 활성화")
+            else:
+                print(f"[!] 얼굴 모델이 없어 표정 추적을 건너뜁니다: {FACE_LANDMARKER_MODEL_PATH}")
         else:
-            print(f"[!] 얼굴 모델이 없어 표정 추적을 건너뜁니다: {FACE_LANDMARKER_MODEL_PATH}")
+            print("[*] RTMPose-WholeBody 133점 모드 활성화")
 
         cap = cv2.VideoCapture(0)
         if not cap.isOpened():
@@ -161,39 +187,52 @@ def run_realtime_system():
 
             frame = cv2.flip(frame, 1)
             timestamp_ms = frame_count * 40
-            results: Any = yolo_model(frame, verbose=False)
-            kpt_vector = np.zeros((51,), dtype=np.float32)
-
-            if results and len(results) > 0 and getattr(results[0], "keypoints", None) is not None:
-                kpts_obj = results[0].keypoints
-                if kpts_obj.data is not None and len(kpts_obj.data) > 0:
-                    kpts_data = kpts_obj.data[0].cpu().numpy()
-                    kpt_vector = kpts_data.flatten()
-                    for pt in kpts_data:
-                        if float(pt[2]) > 0.5:
-                            cv2.circle(frame, (int(pt[0]), int(pt[1])), 4, (0, 255, 0), -1)
-
             hand_frame = None
-            if hand_tracker is not None:
-                hand_frame = hand_tracker.detect(
-                    frame,
-                    timestamp_ms,
-                    mirrored_input=True,
-                )
-                draw_hand_landmarks(frame, hand_frame)
-
             face_frame = None
-            if face_tracker is not None:
-                face_frame = face_tracker.detect(frame, timestamp_ms)
-                draw_face_landmarks(frame, face_frame)
 
-            frame_buffer.append(kpt_vector)
+            if use_rtmpose and rtmpose_tracker is not None:
+                norm_399, raw_133 = rtmpose_tracker.detect_frame(frame)
+                for pt in raw_133[:17]:
+                    if float(pt[2]) > 0.35:
+                        cv2.circle(frame, (int(pt[0]), int(pt[1])), 4, (0, 255, 0), -1)
+                for pt in raw_133[91:133]:
+                    if float(pt[2]) > 0.35:
+                        cv2.circle(frame, (int(pt[0]), int(pt[1])), 2, (0, 165, 255), -1)
+                frame_buffer.append(norm_399)
+            else:
+                results: Any = yolo_model(frame, verbose=False)
+                kpt_vector = np.zeros((51,), dtype=np.float32)
+
+                if results and len(results) > 0 and getattr(results[0], "keypoints", None) is not None:
+                    kpts_obj = results[0].keypoints
+                    if kpts_obj.data is not None and len(kpts_obj.data) > 0:
+                        kpts_data = kpts_obj.data[0].cpu().numpy()
+                        kpt_vector = kpts_data.flatten()
+                        for pt in kpts_data:
+                            if float(pt[2]) > 0.5:
+                                cv2.circle(frame, (int(pt[0]), int(pt[1])), 4, (0, 255, 0), -1)
+
+                if hand_tracker is not None:
+                    hand_frame = hand_tracker.detect(
+                        frame,
+                        timestamp_ms,
+                        mirrored_input=True,
+                    )
+                    draw_hand_landmarks(frame, hand_frame)
+
+                if face_tracker is not None:
+                    face_frame = face_tracker.detect(frame, timestamp_ms)
+                    draw_face_landmarks(frame, face_frame)
+
+                frame_buffer.append(kpt_vector)
+
             frame_count += 1
 
             if len(frame_buffer) == SLIDING_WINDOW_SIZE and frame_count % SLIDING_STEP == 0:
-                norm_kpts = normalize_keypoints(np.array(frame_buffer, dtype=np.float32))
-                feat_102d = extract_features_with_velocity(norm_kpts)
-                input_tensor = torch.tensor(feat_102d, dtype=torch.float32).unsqueeze(0).to(device)
+                window = np.array(frame_buffer, dtype=np.float32)
+                norm_kpts = window if use_rtmpose else normalize_keypoints(window)
+                feat = extract_features_with_velocity(norm_kpts)
+                input_tensor = torch.tensor(feat, dtype=torch.float32).unsqueeze(0).to(device)
 
                 with torch.no_grad():
                     probs = torch.softmax(classifier(input_tensor), dim=1)
@@ -209,8 +248,10 @@ def run_realtime_system():
             cv2.rectangle(overlay, (0, h - 100), (w, h), (0, 0, 0), -1)
             cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
 
-            frame = draw_korean_text(frame, f"단어: {' '.join(detected_words_history)}", (20, h - 85), 20, (0, 255, 255))
-            frame = draw_korean_text(frame, f"문장: {refiner.get_sentence()}", (20, h - 45), 24, (74, 222, 128))
+            text_lines: list[Tuple[str, tuple, int, tuple]] = [
+                (f"단어: {' '.join(detected_words_history)}", (20, h - 85), 20, (0, 255, 255)),
+                (f"문장: {refiner.get_sentence()}", (20, h - 45), 24, (74, 222, 128)),
+            ]
             if hand_frame is not None:
                 sides = [
                     name
@@ -218,24 +259,14 @@ def run_realtime_system():
                     if detected
                 ]
                 hand_status = " ".join(sides) if sides else "손 감지 중"
-                frame = draw_korean_text(
-                    frame,
-                    f"손 관절: {hand_status}",
-                    (20, 30),
-                    18,
-                    (255, 180, 80),
-                )
+                text_lines.append((f"손 관절: {hand_status}", (20, 30), 18, (255, 180, 80)))
             if face_frame is not None:
                 expressions = " · ".join(
                     f"{label} {score:.0%}" for label, score in face_frame.expressions
                 ) or ("중립/표정 감지 중" if face_frame.detected else "얼굴 감지 중")
-                frame = draw_korean_text(
-                    frame,
-                    f"표정: {expressions}",
-                    (20, 58),
-                    18,
-                    (255, 210, 0),
-                )
+                text_lines.append((f"표정: {expressions}", (20, 58), 18, (255, 210, 0)))
+
+            frame = draw_korean_lines(frame, text_lines)
             cv2.imshow("Real-Time Sign Language Translator", frame)
 
             if cv2.waitKey(1) & 0xFF == ord("q"):
