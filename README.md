@@ -9,7 +9,6 @@ Fold8을 포함한 Android 기기(또는 PC 웹캠)에서 촬영한 카메라 �
 - [3. RTMPose 133점 학습 파이프라인 (권장)](#3-rtmpose-133점-학습-파이프라인-권장)
 - [4. PC 추론 서버 및 웹캠 실행](#4-pc-추론-서버-및-웹캠-실행)
 - [5. Android 앱 빌드 및 연결](#5-android-앱-빌드-및-연결)
-- [6. MediaPipe 손·얼굴 모델 (레거시 / 보조 모드)](#6-mediapipe-손얼굴-모델-레거시--보조-모드)
 
 ---
 
@@ -106,29 +105,3 @@ cd android_app
 * GitHub Actions의 **Build Android APK** 워크플로에서도 디버그 APK를 받을 수 있습니다.
 * PC와 휴대폰을 같은 Wi-Fi 네트워크에 연결한 뒤 앱 설정에 **PC 로컬 IP와 포트 `8000`**을 입력합니다.
 * 앱 설정의 **관절 보기**(기본 켜짐)로 감지된 몸·손가락 관절 오버레이를 실시간으로 확인할 수 있습니다.
-
----
-
-## 6. MediaPipe 손·얼굴 모델 (레거시 / 보조 모드)
-
-기존 YOLOv8-pose + MediaPipe 기반 손 인식 모드(`MT_HAND_AWARE=1`) 또는 웹캠 얼굴 표정 표시를 사용하려면 아래 모델 파일을 한 번 다운로드합니다.
-
-```powershell
-Invoke-WebRequest `
-  -Uri "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task" `
-  -OutFile "models\hand_landmarker.task"
-Invoke-WebRequest `
-  -Uri "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task" `
-  -OutFile "models\face_landmarker.task"
-```
-
-### 손 인식 모델(`--hand-aware`) 학습 및 실행
-```powershell
-.\venv\Scripts\python.exe src\modules\hand_tracker.py
-.\venv\Scripts\python.exe src\modules\build_feature_cache.py --hand-aware
-.\venv\Scripts\python.exe src\modules\word_extractor.py train --hand-aware
-.\venv\Scripts\python.exe src\modules\word_extractor.py eval --hand-aware
-
-$env:MT_HAND_AWARE = "1"
-.\venv\Scripts\python.exe main.py --server --host 0.0.0.0 --port 8000
-```
