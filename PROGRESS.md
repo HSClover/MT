@@ -47,7 +47,31 @@
 | **테스트** | `tests/test_face_tracker.py`, `test_main_gui.py`, `test_rtmpose_pipeline.py`, `test_mvp_features.py` | **19/19 통과** | `py_compile` 및 `unittest discover -s tests -v` (0.123s) |
 | **미구현 (예정)** | 경량화 벤치마크, Figma UI, DTW 코치 | 대기 | 6번 관절 축소/ONNX 비교 → Figma 디자인 → 5번 DTW 수어 학습 코치 |
 
-## 4. 최근 변경 로그
+## 4. 앞으로 해야 할 일 (To-Do)
+
+### A. 데이터·학습 (추출 완료 후 외부 터미널에서 실행)
+- [ ] `07~17` 원천 영상 추출 완료 대기 및 `batch_rtmpose_progress.json` 실패 건 확인
+- [ ] 다음 다운로드 시 **AIHub `18번`부터** (`[원천]18_*_video.zip`~) `data/raw/` 직하에 받아 추가 추출 (`extract_rtmpose.bat`)
+- [ ] 텍스트→수어 스켈레톤 사전 인덱스 생성: `.\venv\Scripts\python.exe src\modules\sign_player.py build`
+- [ ] 고립 단어 기준선 모델 학습·검증·스윕 (`train_rtmpose.bat`)
+- [ ] 연속 수어 인식(CSLR) 매니페스트 빌드·학습·WER 평가 (`train_cslr.bat`)
+- [ ] KoBART 문장 교정기 파인튜닝 실행 여부 결정 (`models/kobart_sign_refiner` 생성 시 규칙 폴백 대체)
+
+### B. 빌드·실사용 검증
+- [ ] Android 앱 Gradle 빌드 및 실기기 테스트 (`MainActivity.kt` MVP 1~3 UI, TTS, 음성·글→수어 재생, Top-3 탭, 피드백)
+- [ ] PC 서버(`start_server_rtmpose.bat`) + Android/웹 연결 통합 E2E 확인
+- [ ] `main` PR #4 검토 및 모든 검증 통과 후 병합 (직접 확인 후 요청 시에만 진행)
+
+### C. 코드 보완 (추출 대기 중 병행 가능)
+- [ ] 필요 시 `batch_rtmpose_pipeline.py` 하위 폴더 자동 탐색(`rglob`) 전환 (`_tmp_extract`, `_failed_videos` 제외)
+- [ ] 필요 시 PC 웹캠(`main.py`) 및 iOS 앱(`ios_app`)에도 MVP 1~3 기능(비수지 태그·Top-3·프리셋·TTS) 연동
+
+### D. 다음 단계 기능 로드맵
+- [ ] **MVP 6 — 온디바이스 경량화**: 관절 수 축소(`133점` vs `상체+양손 59점` vs `상체+양손+핵심 얼굴`) 정확도·추론 속도 비교 및 ONNX 변환
+- [ ] **Figma 연동 UI 디자인 개편**: 메인 번역, 프리셋/Top-3, 음성·글→수어 재생, 학습 코치 화면 설계 및 앱 반영
+- [ ] **MVP 5 — 실시간 수어 학습·발음 교정 코치 모드**: 기준 `.npy` vs 사용자 동작 DTW 정렬·점수·오류 관절 강조
+
+## 5. 최근 변경 로그
 
 - `2026-12-28` — `PROGRESS.md` 생성, 다음 AIHub 다운로드 시작 번호 `18번` 기록 (`07~17` 추출 진행 중)
 - `2026-12-27` — MVP 1~4번 구현 및 단위 테스트 19/19 통과 (`antigravity` `5c55594`)
