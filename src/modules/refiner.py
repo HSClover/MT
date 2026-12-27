@@ -17,10 +17,38 @@ from src.config import LLM_MODEL_NAME, MODELS_DIR
 from src.modules.gloss_text import gloss_surface
 
 
+_NEGATION_WORDS = ("없다", "안되다", "안", "아니다", "불가능", "모르다", "못")
+
+
+def apply_non_manual_nuance(sentence: str, tags: Optional[List[str]]) -> str:
+    """비수지 태그(의문/부정/강조/긍정)를 최종 문장 뉘앙스와 문장부호에 반영한다."""
+    text = sentence.strip()
+    if not text or not tags:
+        return text
+
+    tag_set = set(tags)
+    body = text.rstrip(".?!")
+
+    if "부정" in tag_set:
+        tokens = body.split()
+        if not any(tok in _NEGATION_WORDS or tok.endswith(("없다", "없어요", "아님", "아닙니다", "않다")) for tok in tokens):
+            body = f"{body} (부정)"
+
+    if "의문" in tag_set:
+        return body + "?"
+    if "강조" in tag_set:
+        return body + "!"
+    if "긍정" in tag_set and not body.startswith("네,"):
+        return f"네, {body}."
+    return body + "."
+
+
 class AsyncSignRefiner:
     def __init__(self, model_name: str = LLM_MODEL_NAME, use_llm: bool = True):
         self.word_queue: queue.Queue = queue.Queue()
         self.current_sentence: str = "수어 동작을 대기 중입니다..."
+        self.current_tags: List[str] = []
+        self._pending_tags: List[str] = []
         self.is_running: bool = True
         self._lock = threading.Lock()
 
@@ -67,12 +95,28 @@ class AsyncSignRefiner:
             self.tokenizer = None
             self.model = None
 
-    def push_word(self, word: str):
+    def push_word(self, word: str, non_manual_tags: Optional[List[str]] = None):
         """분류기는 동음이의 번호가 붙은 id('주다1', '지시1#')를 내준다.
         문장을 만들 때는 뜻만 쓴다('주다', '지시'). 의미 숫자('1층', '6시30분')는 보존한다."""
         surface = gloss_surface(word)
+        if non_manual_tags:
+            self.push_non_manual(non_manual_tags)
         if surface:
             self.word_queue.put(surface)
+
+    def push_non_manual(self, tags: List[str]) -> None:
+        clean = [str(t).strip() for t in tags if str(t).strip()]
+        if not clean:
+            return
+        with self._lock:
+            for tag in clean:
+                if tag not in self._pending_tags:
+                    self._pending_tags.append(tag)
+            self.current_tags = list(self._pending_tags)
+
+    def get_non_manual_tags(self) -> List[str]:
+        with self._lock:
+            return list(self.current_tags)
 
     def get_sentence(self) -> str:
         with self._lock:
@@ -93,18 +137,28 @@ class AsyncSignRefiner:
                 last_input_time = time.time()
             except queue.Empty:
                 if collected_words and (time.time() - last_input_time >= 1.0):
-                    refined = self._seq2seq_refine(collected_words)
+                    with self._lock:
+                        tags = list(self._pending_tags)
+                        self._pending_tags.clear()
+                    refined = self._seq2seq_refine(collected_words, non_manual_tags=tags)
                     with self._lock:
                         self.current_sentence = refined
+                        self.current_tags = tags
                     collected_words.clear()
 
-    def _seq2seq_refine(self, words: List[str]) -> str:
+    def _seq2seq_refine(self, words: List[str], non_manual_tags: Optional[List[str]] = None) -> str:
         raw_text = " ".join(words)
+        use_nmm_tokens = os.environ.get("MT_REFINER_USE_NMM_TOKENS", "").strip() == "1"
+        model_input = (
+            " ".join(f"[{t}]" for t in non_manual_tags) + " " + raw_text
+            if (non_manual_tags and use_nmm_tokens)
+            else raw_text
+        )
 
         if self.model is not None and self.tokenizer is not None:
             try:
                 inputs = self.tokenizer(
-                    raw_text,
+                    model_input,
                     return_tensors="pt",
                     max_length=64,
                     truncation=True,
@@ -119,8 +173,8 @@ class AsyncSignRefiner:
                     )
                 decoded = self.tokenizer.decode(output_ids[0], skip_special_tokens=True).strip()
                 if decoded:
-                    return decoded if decoded.endswith((".", "?", "!")) else decoded + "."
+                    return apply_non_manual_nuance(decoded, non_manual_tags)
             except Exception as exc:
                 print(f"[!] KoBART 문장 교정 추론 오류 (규칙 폴백 사용): {exc}")
 
-        return raw_text + "."
+        return apply_non_manual_nuance(raw_text + ".", non_manual_tags)
