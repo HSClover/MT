@@ -29,7 +29,25 @@
 - [ ] Figma 연동 앱 UI 디자인 개편
 - [ ] MVP 5: 실시간 수어 학습·발음 교정 코치 모드 (DTW 정렬·점수·오류 부위 강조)
 
-## 3. 최근 변경 로그
+## 3. 코드 모듈별 진행 현황
+
+| 영역 | 파일 | 상태 | 비고 |
+| :--- | :--- | :--- | :--- |
+| **실시간 추론 서버 / 웹 UI** | `src/app.py` | 구현·테스트 완료 | RTMPose 133점 공용 캐시, 비동기 스레드 추론, `/api/presets`, `/api/text-to-sign`, `/api/feedback`, WS Top-3 후보·프리셋·비수지 태그·TTS·수어 재생·피드백 |
+| **Android 앱** | `android_app/.../MainActivity.kt` | 구현 완료 (빌드 검증 대기) | TTS(자동/수동), 프리셋 칩, 비수지 태그 배지, Top-3 후보 탭, 음성·글→수어 스켈레톤 재생, 수정 제보 다이얼로그 (Gradle 빌드·실기기 확인 필요) |
+| **iOS 앱** | `ios_app/Sources/*.swift` | 기본 연결만 완료 | 카메라 WebSocket 연동만 구현됨 (MVP 1~3 UI/기능 미반영) |
+| **PC 웹캠 / GUI** | `main.py`, `main_gui.py`, `src/server_gui.py` | 동작 완료 (MVP 일부 미연동) | RTMPose 133점 실시간 추론 + 얼굴 표정 오버레이 + GUI 로그 상한 적용 (`main.py`는 비수지 태그·Top-3·프리셋 미연동) |
+| **키포인트 추출 / 배치** | `rtmpose_config.py`, `rtmpose_extractor.py`, `batch_rtmpose_pipeline.py`, `run_rtmpose_batch.ps1` | 운영 중 | `yolox` bbox 캐싱·멀티 워커(x3)·NanaZipC/7z 고속 해제·중단 재개 지원 (`data/raw/` 직하 `glob` 탐색만 지원) |
+| **고립 단어 분류** | `model.py`, `features.py`, `word_extractor.py`, `gloss_text.py` | 구현 완료 (재학습 대기) | 133점(798차원) BiLSTM+Attention 학습·평가·신뢰도 스윕 (`07~17` 추출 완료 후 `train_rtmpose.bat` 실행 예정) |
+| **연속 수어 인식 (CSLR)** | `src/modules/cslr.py`, `train_cslr.bat` | 구현·단위 테스트 완료 (학습 대기) | `real_sen` 멀티 글로스 기반 `Conv1d(stride 2) + 2-layer BiGRU + CTC`, 카메라 각도 그룹 분할, WER 평가 |
+| **비수지 신호 & 문장 교정** | `src/modules/non_manual.py`, `src/modules/refiner.py`, `face_tracker.py` | 구현·단위 테스트 완료 | 얼굴 68점·코·귀 기반 `[의문]`/`[부정]`/`[긍정]`/`[강조]` 태그 추출 → 규칙 폴백/KoBART 뉘앙스 반영 (`models/kobart_sign_refiner` 부재 시 규칙 폴백) |
+| **KoBART 파인튜닝 스크립트** | `build_refiner_dataset.py`, `train_refiner.py` | 기존 스크립트 유지 (미실행) | 현재 `merged_nikl_data.json` 기준 작성됨; 파인튜닝 가중치 생성 대기 |
+| **양방향 재생 / 프리셋 / 피드백** | `sign_player.py`, `presets.py`, `feedback.py` | 구현·단위 테스트 완료 | 대표 `.npy` 사전 인덱스(`sign_dict_index.json` 생성 대기), 5개 상황 프리셋 소프트 부스트, 수정 라벨+`.npy` 스냅샷 저장 |
+| **실행 런처 (`.bat`)** | `extract_rtmpose.bat`, `train_rtmpose.bat`, `train_cslr.bat`, `start_server_rtmpose.bat`, `start_webcam_rtmpose.bat`, `start_gui.bat` | 준비 완료 | ASCII/CRLF 인코딩 적용 |
+| **테스트** | `tests/test_face_tracker.py`, `test_main_gui.py`, `test_rtmpose_pipeline.py`, `test_mvp_features.py` | **19/19 통과** | `py_compile` 및 `unittest discover -s tests -v` (0.123s) |
+| **미구현 (예정)** | 경량화 벤치마크, Figma UI, DTW 코치 | 대기 | 6번 관절 축소/ONNX 비교 → Figma 디자인 → 5번 DTW 수어 학습 코치 |
+
+## 4. 최근 변경 로그
 
 - `2026-12-28` — `PROGRESS.md` 생성, 다음 AIHub 다운로드 시작 번호 `18번` 기록 (`07~17` 추출 진행 중)
 - `2026-12-27` — MVP 1~4번 구현 및 단위 테스트 19/19 통과 (`antigravity` `5c55594`)
