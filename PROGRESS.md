@@ -10,11 +10,12 @@
 
 | 배치 번호 | 상태 | 비고 |
 | :--- | :--- | :--- |
-| `01` ~ `06` | 완료 (`crowd`, `real_sen`, `real_word`) | 손상 원본 MP4 8개 제외, `feat_cache_rtmpose` 초기 생성 완료 (`56,193` 샘플 / `200` 클래스) |
-| `07` ~ `17` | 추출 진행 중 (`real_sen`, `real_word`) | 2026-12-28 기준 `10`, `14`, `16` `real_sen` 추출 완료 |
-| **`18` ~** | **다운로드 예정** | **다음번 다운로드 시 18번부터 받아 `data/raw/` 바로 아래에 배치** |
+| `01` ~ `06` | 완료 (`crowd`, `real_sen`, `real_word`) | 손상 원본 MP4 8개 제외 |
+| `07` ~ `17` | **완료 (`real_sen`, `real_word`)** | 22개 zip 전부 추출·삭제 완료 (누적 40개 zip, 정상 `144,390`개 / 손상 `33`개) |
+| **`18` ~** | **다운로드 예정** | **다음번 다운로드 시 18번부터 받아 `data/raw/` 바로 아래에 배치 (`[원천]18_*_video.zip`~)** |
 
 - `morpheme` 라벨 ZIP (`01_crowd`, `01_real_sen`, `01_real_word`): `data/processed/morpheme/`에 전체 해제 완료 (417,000 JSON)
+- 참고: `data/raw/`에 남아 있는 `[라벨]07~16_*_keypoint.zip` 20개(**215.75 GB**)는 OpenPose 좌표라 RTMPose에서 미사용 (정리 가능)
 
 ## 2. 개발 로드맵 및 완료 현황
 
@@ -50,7 +51,8 @@
 ## 4. 앞으로 해야 할 일 (To-Do)
 
 ### A. 데이터·학습 (추출 완료 후 외부 터미널에서 실행)
-- [ ] `07~17` 원천 영상 추출 완료 대기 및 `batch_rtmpose_progress.json` 실패 건 확인
+- [x] `07~17` 원천 영상 추출 완료 확인 (누적 40개 zip, 정상 `144,390`개 / 손상 `33`개)
+- [ ] (`data/raw/` 여유 확보 필요 시) 미사용 `[라벨]07~16_*_keypoint.zip` 20개(215.75 GB) 정리
 - [ ] 다음 다운로드 시 **AIHub `18번`부터** (`[원천]18_*_video.zip`~) `data/raw/` 직하에 받아 추가 추출 (`extract_rtmpose.bat`)
 - [ ] 텍스트→수어 스켈레톤 사전 인덱스 생성: `.\venv\Scripts\python.exe src\modules\sign_player.py build`
 - [ ] 고립 단어 기준선 모델 학습·검증·스윕 (`train_rtmpose.bat`)
@@ -73,6 +75,7 @@
 
 ## 5. 최근 변경 로그
 
+- `2026-12-29` — `07~17` 원천 22개 zip 추출 완료 반영 (누적 40개 zip, 정상 `144,390`개 / 손상 `33`개)
 - `2026-12-28` — `PROGRESS.md` 생성, 다음 AIHub 다운로드 시작 번호 `18번` 기록 (`07~17` 추출 진행 중)
 - `2026-12-27` — MVP 1~4번 구현 및 단위 테스트 19/19 통과 (`antigravity` `5c55594`)
 - `2026-12-27` — `antigravity` → `main` PR #4 생성 ([PR #4](https://github.com/HSClover/MT/pull/4))
