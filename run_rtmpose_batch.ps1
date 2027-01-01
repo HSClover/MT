@@ -1,10 +1,10 @@
-Set-Location "M:\MT"
-& "M:\MT\venv\Scripts\Activate.ps1"
+Set-Location $PSScriptRoot
+& (Join-Path $PSScriptRoot "venv\Scripts\Activate.ps1")
 
 Write-Host "=== RTMPose 133pt Batch Extraction (Resume Enabled) ===" -ForegroundColor Cyan
 Write-Host "Using venv Python: $((Get-Command python).Source)" -ForegroundColor DarkGray
 
-& "M:\MT\venv\Scripts\python.exe" "src\modules\batch_rtmpose_pipeline.py" `
+& (Join-Path $PSScriptRoot "venv\Scripts\python.exe") "src\modules\batch_rtmpose_pipeline.py" `
   --exclude syn `
   --delete-zip `
   --max-failed-to-keep 10 `

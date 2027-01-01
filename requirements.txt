@@ -1,4 +1,4 @@
-# M:\MT 수어 번역 파이프라인 의존성 (현재 설치 버전 고정, Python 3.12.10 / Windows x64)
+# MT 수어 번역 파이프라인 의존성 (현재 설치 버전 고정, Python 3.12.10 / Windows x64)
 # 설치: .\venv\Scripts\python.exe -m pip install -r requirements.txt
 # torch / torchvision 은 CUDA 13.2 wheel 인덱스에서 설치해야 한다:
 #   .\venv\Scripts\python.exe -m pip install torch==2.14.0+cu132 torchvision==0.29.0+cu132 --index-url https://download.pytorch.org/whl/cu132
