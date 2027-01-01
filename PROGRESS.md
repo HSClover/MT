@@ -11,8 +11,8 @@
 | 배치 번호 | 상태 | 비고 |
 | :--- | :--- | :--- |
 | `01` ~ `06` | 완료 (`crowd`, `real_sen`, `real_word`) | 손상 원본 MP4 8개 제외 |
-| `07` ~ `17` | **완료 (`real_sen`, `real_word`)** | 22개 zip 전부 추출·삭제 완료 (누적 40개 zip, 정상 `144,390`개 / 손상 `33`개) |
-| `18` ~ `32` | 다운로드 진행 중 | 완료 후 `data/raw/` 직하 배치 및 `extract_rtmpose.bat` 실행 |
+| `07` ~ `17` | 완료 (`real_sen`, `real_word`) | 22개 zip 추출·삭제 완료 |
+| `18` ~ `32` | **완료 (`real_sen`, `real_word`)** | 30개 zip 전부 추출·삭제 완료 (누적 70개 zip, 정상 `256,943`개 / 손상 `57`개, `feat_cache_rtmpose` **`298,546` 샘플 / `97,978` 영상 / 200 클래스**) |
 | **`33` ~** | **다운로드 예정** | **다음번 다운로드 시 33번부터 받아 `data/raw/` 바로 아래에 배치 (`[원천]33_*_video.zip`~)** |
 
 - `morpheme` 라벨 ZIP (`01_crowd`, `01_real_sen`, `01_real_word`): `data/processed/morpheme/`에 전체 해제 완료 (417,000 JSON)
@@ -26,7 +26,7 @@
 - [x] MVP 2: 비수지 신호(얼굴 68점·고개) 태그 추출 → 문장 교정기 뉘앙스 연동
 - [x] MVP 3: 상황별 프리셋(`전체`/`교통`/`긴급`/`병원`/`결제`) + Top-3 후보 탭 + 오인식 피드백 수집
 - [x] MVP 4: `real_sen` 기반 BiGRU+CTC 연속 수어 인식(CSLR) 모듈 (`src/modules/cslr.py`, `train_cslr.bat`)
-- [ ] `07~17` 추출 완료 후 사전 인덱스(`sign_player.py build`), 단어 모델(`train_rtmpose.bat`), CSLR(`train_cslr.bat`) 학습 및 검증
+- [ ] 사전 인덱스(`sign_player.py build`), 단어 모델(`train_rtmpose.bat`), CSLR(`train_cslr.bat`) 학습 및 검증 (`298,546` 샘플 캐시 준비 완료)
 - [ ] MVP 6: 온디바이스 경량화 (관절 수 축소별 정확도/속도 비교 실험)
 - [ ] Figma 연동 앱 UI 디자인 개편
 - [ ] MVP 5: 실시간 수어 학습·발음 교정 코치 모드 (DTW 정렬·점수·오류 부위 강조)
@@ -40,7 +40,7 @@
 | **iOS 앱** | `ios_app/Sources/*.swift` | 기본 연결만 완료 | 카메라 WebSocket 연동만 구현됨 (MVP 1~3 UI/기능 미반영) |
 | **PC 웹캠 / GUI** | `main.py`, `main_gui.py`, `src/server_gui.py` | 동작 완료 (MVP 일부 미연동) | RTMPose 133점 실시간 추론 + 얼굴 표정 오버레이 + GUI 로그 상한 적용 (`main.py`는 비수지 태그·Top-3·프리셋 미연동) |
 | **키포인트 추출 / 배치** | `rtmpose_config.py`, `rtmpose_extractor.py`, `batch_rtmpose_pipeline.py`, `run_rtmpose_batch.ps1` | 운영 중 | `yolox` bbox 캐싱·멀티 워커(x3)·NanaZipC/7z 고속 해제·중단 재개 지원 (`data/raw/` 직하 `glob` 탐색만 지원) |
-| **고립 단어 분류** | `model.py`, `features.py`, `word_extractor.py`, `gloss_text.py` | 구현 완료 (재학습 대기) | 133점(798차원) BiLSTM+Attention 학습·평가·신뢰도 스윕 (`07~17` 추출 완료 후 `train_rtmpose.bat` 실행 예정) |
+| **고립 단어 분류** | `model.py`, `features.py`, `word_extractor.py`, `gloss_text.py` | 구현 완료 (학습 준비 완료) | 133점(798차원) BiLSTM+Attention 학습·평가·신뢰도 스윕 (`298,546` 샘플 캐시 완료, `train_rtmpose.bat` 실행 대기) |
 | **연속 수어 인식 (CSLR)** | `src/modules/cslr.py`, `train_cslr.bat` | 구현·단위 테스트 완료 (학습 대기) | `real_sen` 멀티 글로스 기반 `Conv1d(stride 2) + 2-layer BiGRU + CTC`, 카메라 각도 그룹 분할, WER 평가 |
 | **비수지 신호 & 문장 교정** | `src/modules/non_manual.py`, `src/modules/refiner.py`, `face_tracker.py` | 구현·단위 테스트 완료 | 얼굴 68점·코·귀 기반 `[의문]`/`[부정]`/`[긍정]`/`[강조]` 태그 추출 → 규칙 폴백/KoBART 뉘앙스 반영 (`models/kobart_sign_refiner` 부재 시 규칙 폴백) |
 | **KoBART 파인튜닝 스크립트** | `build_refiner_dataset.py`, `train_refiner.py` | 기존 스크립트 유지 (미실행) | 현재 `merged_nikl_data.json` 기준 작성됨; 파인튜닝 가중치 생성 대기 |
@@ -54,7 +54,7 @@
 ### A. 데이터·학습 (추출 완료 후 외부 터미널에서 실행)
 - [x] `07~17` 원천 영상 추출 완료 확인 (누적 40개 zip, 정상 `144,390`개 / 손상 `33`개)
 - [x] 미사용 `[라벨]07~16_*_keypoint.zip` 20개(215.75 GB) 삭제 완료
-- [ ] `18~32` 다운로드 완료 후 `data/raw/` 직하 배치 및 추가 추출 (`extract_rtmpose.bat`)
+- [x] `18~32` 원천 영상 30개 zip 추출 및 캐시 갱신 완료 (누적 70개 zip, 정상 `256,943`개 / 손상 `57`개, 캐시 `298,546` 샘플)
 - [ ] 다음 다운로드 시 **AIHub `33번`부터** (`[원천]33_*_video.zip`~) 받아 추가 추출
 - [ ] 텍스트→수어 스켈레톤 사전 인덱스 생성: `.\venv\Scripts\python.exe src\modules\sign_player.py build`
 - [ ] 고립 단어 기준선 모델 학습·검증·스윕 (`train_rtmpose.bat`)
@@ -77,6 +77,7 @@
 
 ## 5. 최근 변경 로그
 
+- `2027-01-02` — `18~32` 원천 30개 zip 추출 및 캐시 갱신 완료 반영 (누적 70개 zip, 정상 `256,943`개 / 손상 `57`개, 캐시 `298,546` 샘플, `label_map.json` 갱신)
 - `2026-12-29` — 미사용 `[라벨]07~16_*_keypoint.zip` 20개(215.75 GB) 삭제, `18~32` 다운로드 중 / 다음 다운로드 시작 번호 `33번` 반영
 - `2026-12-29` — `07~17` 원천 22개 zip 추출 완료 반영 (누적 40개 zip, 정상 `144,390`개 / 손상 `33`개)
 - `2026-12-28` — `PROGRESS.md` 생성, 다음 AIHub 다운로드 시작 번호 `18번` 기록 (`07~17` 추출 진행 중)
