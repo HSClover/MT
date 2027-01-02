@@ -1,5 +1,5 @@
 @echo off
-cd /d "%~dp0"
+cd /d "%~dp0.."
 echo [*] Starting RTMPose 133pt training and evaluation...
 ".\venv\Scripts\python.exe" src\modules\word_extractor.py train --rtmpose
 if errorlevel 1 goto :error

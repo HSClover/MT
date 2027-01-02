@@ -1,5 +1,5 @@
 @echo off
-cd /d "%~dp0"
+cd /d "%~dp0.."
 set MT_RTMPOSE=1
 echo === CSLR (BiGRU + CTC) Build / Train / Eval ===
 ".\venv\Scripts\python.exe" "src\modules\cslr.py" build --classes 200 --min-glosses 2

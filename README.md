@@ -54,16 +54,18 @@
 
 ### 1. 빠른 실행 (`.bat` 런처)
 
-Windows에서는 최상위 폴더의 `.bat` 파일을 더블클릭해 `venv` 환경과 `MT_RTMPOSE=1` 모드로 바로 실행할 수 있습니다. 모든 스크립트는 현재 폴더 기준 상대 경로를 사용하므로 드라이브나 폴더 위치를 옮겨도 그대로 동작합니다.
+Windows에서는 `bat/` 폴더의 `.bat` 파일을 더블클릭해 `venv` 환경과 `MT_RTMPOSE=1` 모드로 바로 실행할 수 있습니다. 모든 스크립트는 프로젝트 루트 기준 상대 경로(`%~dp0..`)를 사용하므로 드라이브나 폴더 위치를 옮겨도 그대로 동작합니다.
 
 | 파일 | 설명 |
 | :--- | :--- |
-| `extract_rtmpose.bat` | **추가 학습용** 원천 MP4 `.zip` 순차 해제 → RTMPose 133점 `.npy` 추출 → 캐시 갱신 (`run_rtmpose_batch.ps1` 실행, 기존 `.npy` 자동 건너뜀) |
-| `train_rtmpose.bat` | RTMPose 133점 모델 학습(`train`) → 검증(`eval`) → 신뢰도 스윕(`sweep`) 순차 실행 |
-| `train_cslr.bat` | CSLR (BiGRU + CTC) 데이터 구축(`build`) → 학습(`train`) → 검증(`eval`) 순차 실행 |
-| `start_server_rtmpose.bat` | Android 앱 연결용 RTMPose 133점 추론 서버 시작 (`0.0.0.0:8000`) |
-| `start_webcam_rtmpose.bat` | PC 웹캠 기반 RTMPose 133점 실시간 수어 인식 실행 |
-| `start_gui.bat` | 웹캠·Android 서버 통합 GUI 런처(`main_gui.py`) 실행 |
+| `bat/extract_rtmpose.bat` | **추가 학습용** 원천 MP4 `.zip` 순차 해제 → RTMPose 133점 `.npy` 추출 → 캐시 갱신 (`run_rtmpose_batch.ps1` 실행, 기존 `.npy` 자동 건너뜀) |
+| `bat/build_sign_dict.bat` | 텍스트·음성 → 수어 스켈레톤 재생용 사전 인덱스(`sign_dict_index.json`) 생성 |
+| `bat/train_rtmpose.bat` | RTMPose 133점 고립 단어 모델 학습(`train`) → 검증(`eval`) → 신뢰도 스윕(`sweep`) 순차 실행 |
+| `bat/train_cslr.bat` | CSLR (BiGRU + CTC) 데이터 구축(`build`) → 학습(`train`) → 검증(`eval`) 순차 실행 |
+| `bat/train_refiner.bat` | KoBART 문장 교정기 파인튜닝 (데이터셋 미존재 시 자동 생성 후 학습) |
+| `bat/start_server_rtmpose.bat` | Android 앱 연결용 RTMPose 133점 추론 서버 시작 (`0.0.0.0:8000`) |
+| `bat/start_webcam_rtmpose.bat` | PC 웹캠 기반 RTMPose 133점 실시간 수어 인식 실행 |
+| `bat/start_gui.bat` | 웹캠·Android 서버 통합 GUI 런처(`main_gui.py`) 실행 |
 
 ### 2. 환경 설치
 
@@ -86,10 +88,10 @@ COCO-WholeBody 133점(몸 17 + 발 6 + 얼굴 68 + 양손 42, 속도 포함 798�
 
 ```powershell
 # 1. [추가 학습용] 새 원천 MP4 zip 순차 해제 -> 133점 .npy 추출 -> 캐시(feat_cache_rtmpose) 갱신
-#    (extract_rtmpose.bat 더블클릭 또는 프로젝트 루트에서 아래 명령 실행)
+#    (bat\extract_rtmpose.bat 더블클릭 또는 프로젝트 루트에서 아래 명령 실행)
 powershell -NoExit -ExecutionPolicy Bypass -File ".\run_rtmpose_batch.ps1"
 
-# 2. 모델 학습 / 검증 / 신뢰도 게이트 스윕 (또는 train_rtmpose.bat 더블클릭)
+# 2. 모델 학습 / 검증 / 신뢰도 게이트 스윕 (또는 bat\train_rtmpose.bat 더블클릭)
 .\venv\Scripts\python.exe src\modules\word_extractor.py train --rtmpose
 .\venv\Scripts\python.exe src\modules\word_extractor.py eval --rtmpose
 .\venv\Scripts\python.exe src\modules\word_extractor.py sweep --rtmpose
